@@ -1,0 +1,33 @@
+[Unit]
+Description=TwakAI Signal Workers (event router, CMC scanner, confirmation collector, key-level scanner)
+Documentation=file:///home/trashpanda/repos/ft_userdata/docs/night-watch-control-plane.md
+After=network-online.target
+Wants=network-online.target
+# Signals must be healthy before night-watch considers itself fully ready,
+# but night-watch can run independently if signals are degraded.
+Before=twakai-night-watch.service
+
+[Service]
+Type=simple
+WorkingDirectory=/home/trashpanda/repos/ft_userdata
+# docker compose up (without -d) stays in the foreground and exits when all
+# services stop.  Individual container crashes are handled by each container's
+# own restart: unless-stopped policy.  systemd restarts the compose process
+# only if it exits unexpectedly (non-zero exit code).
+ExecStart=docker compose --profile signals up --remove-orphans
+ExecStop=docker compose --profile signals stop
+ExecReload=docker compose --profile signals restart
+Environment=HOME=/home/trashpanda
+Environment=PATH=/home/trashpanda/.npm-global/bin:/home/trashpanda/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PYTHONUNBUFFERED=1
+Restart=on-failure
+RestartSec=15
+TimeoutStartSec=180
+TimeoutStopSec=60
+KillMode=process
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=twakai-signals
+
+[Install]
+WantedBy=twakai.target

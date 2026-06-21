@@ -1,0 +1,24 @@
+[Unit]
+Description=TwakAI Night Watch control dashboard
+Documentation=file:///home/trashpanda/repos/ft_userdata/docs/night-watch-control-plane.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/trashpanda/repos/ft_userdata
+ExecStart=/home/trashpanda/repos/ft_userdata/bin/python scripts/run_control_dashboard.py --host 127.0.0.1 --port 8787
+Environment=HOME=/home/trashpanda
+Environment=PATH=/home/trashpanda/repos/ft_userdata/bin:/home/trashpanda/.npm-global/bin:/home/trashpanda/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PYTHONUNBUFFERED=1
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=20
+KillMode=control-group
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+UMask=0077
+
+[Install]
+WantedBy=default.target

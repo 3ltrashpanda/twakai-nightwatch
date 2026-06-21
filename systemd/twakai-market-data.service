@@ -1,0 +1,24 @@
+[Unit]
+Description=TwakAI Market Data Worker (live Binance WS + fingerprint engine)
+Documentation=file:///home/trashpanda/repos/ft_userdata/docs/night-watch-control-plane.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/trashpanda/repos/ft_userdata
+ExecStart=/home/trashpanda/repos/ft_userdata/bin/python scripts/run_market_data_worker.py
+Environment=HOME=/home/trashpanda
+Environment=PATH=/home/trashpanda/.npm-global/bin:/home/trashpanda/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PYTHONUNBUFFERED=1
+Restart=on-failure
+RestartSec=15
+TimeoutStartSec=60
+TimeoutStopSec=30
+KillMode=process
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=twakai-market-data
+
+[Install]
+WantedBy=twakai.target

@@ -1,0 +1,358 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>TwakAI - Vault</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <canvas id="chain-field" aria-hidden="true"></canvas>
+  <div class="noise"></div><div class="scanline"></div>
+
+  <header class="compact-header">
+    <div class="brand-block">
+      <p class="eyebrow">SELF-CUSTODY VAULT / BSC MAINNET</p>
+      <h1><span>TwakAI</span> - Vault</h1>
+      <p class="sponsor-subtitle">Powered by <a href="https://trustwallet.com/" target="_blank" rel="noreferrer">Trust Wallet</a> + <a href="https://www.bnbchain.org/" target="_blank" rel="noreferrer">BNB Chain</a> — key never leaves device</p>
+    </div>
+    <div class="status-pill online" id="vault-status"><span></span> LOCAL KEYSTORE</div>
+  </header>
+
+  <nav class="app-nav">
+    <a href="/">CONTROL DECK</a>
+    <a href="/skills.html">TRADING SKILLS</a>
+    <a href="/lab.html">STRATEGY LAB</a>
+    <a href="/paper_stacks.html">PAPER STACKS</a>
+    <a href="/live_stacks.html">LIVE STACKS</a>
+    <a href="/agent.html">CODEX AGENT</a>
+    <a class="active nav-vault-link" href="/wallet.html">
+      <svg class="nav-vault-svg" viewBox="0 0 20 20" fill="none" aria-hidden="true"><circle cx="10" cy="10" r="7.5" stroke="currentColor" stroke-width="1.2"/><ellipse cx="10" cy="10" rx="7.5" ry="3.2" stroke="currentColor" stroke-width="0.9" stroke-dasharray="4 3" class="vault-eq"/><line x1="10" y1="2.5" x2="10" y2="17.5" stroke="currentColor" stroke-width="0.9"/><circle cx="10" cy="10" r="2" fill="currentColor"/></svg>VAULT
+    </a>
+  </nav>
+
+  <main>
+  <div class="wallet-wrap">
+
+    <!-- ── ACCOUNT CARD ─────────────────────────────────────────────── -->
+    <section class="wcard account-card">
+      <canvas class="globe-bg" id="vault-globe" aria-hidden="true"></canvas>
+      <div class="account-content">
+        <div class="account-network">
+          <svg class="vault-badge" viewBox="0 0 28 28" fill="none">
+            <circle cx="14" cy="14" r="12" stroke="currentColor" stroke-width="1.4" opacity=".5"/>
+            <ellipse cx="14" cy="14" rx="12" ry="5" stroke="currentColor" stroke-width="1" stroke-dasharray="3 2.5"/>
+            <line x1="14" y1="2" x2="14" y2="26" stroke="currentColor" stroke-width="1"/>
+            <circle cx="14" cy="14" r="3" fill="currentColor"/>
+          </svg>
+          <span class="chain-badge chain-bsc">BNB SMART CHAIN</span>
+          <span style="color:var(--muted);font:9px ui-monospace,monospace;letter-spacing:.06em">MAINNET</span>
+        </div>
+        <div class="account-balance">
+          <strong id="hero-total-usd">$—</strong>
+          <small>TOTAL PORTFOLIO VALUE &nbsp;·&nbsp; <span id="balance-updated-at" style="color:var(--muted)">—</span></small>
+        </div>
+        <div class="account-addr-row">
+          <code id="hero-address">LOADING...</code>
+          <button class="icon-btn" id="copy-addr-btn" type="button" title="Copy address">
+            <svg viewBox="0 0 16 16" fill="none"><rect x="5" y="5" width="9" height="9" rx="1" stroke="currentColor" stroke-width="1.3"/><path d="M3 11V3h8" stroke="currentColor" stroke-width="1.3" stroke-linecap="round"/></svg>
+          </button>
+          <button class="icon-btn" id="qr-btn" type="button" title="Show QR code">
+            <svg viewBox="0 0 16 16" fill="none"><rect x="1" y="1" width="6" height="6" rx=".5" stroke="currentColor" stroke-width="1.2"/><rect x="3" y="3" width="2" height="2" fill="currentColor"/><rect x="9" y="1" width="6" height="6" rx=".5" stroke="currentColor" stroke-width="1.2"/><rect x="11" y="3" width="2" height="2" fill="currentColor"/><rect x="1" y="9" width="6" height="6" rx=".5" stroke="currentColor" stroke-width="1.2"/><rect x="3" y="11" width="2" height="2" fill="currentColor"/><rect x="9" y="11" width="2" height="2" fill="currentColor"/><rect x="13" y="9" width="2" height="2" fill="currentColor"/><rect x="9" y="13" width="2" height="4" fill="currentColor"/></svg>
+          </button>
+        </div>
+        <div class="account-actions">
+          <button class="action-btn" id="refresh-balance-btn" type="button">
+            <svg viewBox="0 0 16 16" fill="none"><path d="M13.5 8A5.5 5.5 0 1 1 8 2.5c2 0 3.8 1.1 4.8 2.7" stroke="currentColor" stroke-width="1.4" stroke-linecap="round"/><path d="M11.5 2l1.3 3.2L9.6 5" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round"/></svg>
+            REFRESH BALANCE
+          </button>
+          <button class="action-btn" id="scan-dust-btn" type="button">
+            <svg viewBox="0 0 16 16" fill="none"><circle cx="8" cy="8" r="5.5" stroke="currentColor" stroke-width="1.3"/><circle cx="8" cy="8" r="2" fill="currentColor" opacity=".4"/><line x1="8" y1="1" x2="8" y2="3" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><line x1="8" y1="13" x2="8" y2="15" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><line x1="1" y1="8" x2="3" y2="8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/><line x1="13" y1="8" x2="15" y2="8" stroke="currentColor" stroke-width="1.5" stroke-linecap="round"/></svg>
+            SCAN DUST
+          </button>
+          <label class="action-btn" id="hold-toggle-wrap" style="cursor:pointer">
+            <input type="checkbox" id="hold-mode-toggle" style="display:none">
+            <svg viewBox="0 0 16 16" fill="none"><path d="M8 1L2 3.5v4.2c0 2.8 2.2 4.8 6 5.3 3.8-.5 6-2.5 6-5.3V3.5L8 1z" stroke="currentColor" stroke-width="1.3"/></svg>
+            <span id="hold-mode-label">HOLD MODE</span>
+          </label>
+        </div>
+      </div>
+    </section>
+
+    <!-- ── ASSET LIST ──────────────────────────────────────────────── -->
+    <section class="wcard" style="padding:0">
+      <div style="padding:22px 24px 14px;display:flex;align-items:center;justify-content:space-between">
+        <div>
+          <p class="eyebrow">TOKEN BALANCES</p>
+          <h2>Wallet assets</h2>
+        </div>
+      </div>
+      <div class="asset-list" id="asset-list">
+        <div class="asset-list-empty">Loading balances...</div>
+      </div>
+    </section>
+
+    <!-- ── RECEIVE ─────────────────────────────────────────────────── -->
+    <section class="wcard receive-section">
+      <div class="wcard-head">
+        <div>
+          <p class="eyebrow">DEPOSIT / RECEIVE</p>
+          <h2>Fund this vault</h2>
+        </div>
+        <div style="display:flex;gap:6px">
+          <button class="chain-tab active" id="tab-bsc" onclick="switchChainTab('bsc')">BSC</button>
+          <button class="chain-tab" id="tab-sol" onclick="switchChainTab('sol')">SOLANA</button>
+        </div>
+      </div>
+
+      <!-- BSC panel -->
+      <div class="receive-body" id="recv-panel-bsc">
+        <div id="inline-qr-wrap">
+          <canvas id="inline-qr-canvas" width="180" height="180"></canvas>
+        </div>
+        <code id="recv-bsc-addr">LOADING...</code>
+        <div style="display:flex;gap:10px;flex-wrap:wrap;justify-content:center">
+          <button class="btn-ghost btn-sm" onclick="copyAddr('recv-bsc-addr')">COPY ADDRESS</button>
+          <button class="btn-ghost btn-sm" onclick="openQR('bsc')">FULLSCREEN QR</button>
+        </div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;justify-content:center">
+          <span class="chain-badge chain-bsc" style="font-size:7px">BNB</span>
+          <span class="chain-badge chain-bsc" style="font-size:7px">USDT BEP-20</span>
+          <span class="chain-badge chain-bsc" style="font-size:7px">ALL BEP-20</span>
+        </div>
+        <p class="receive-warning">Send only BEP-20 / BSC Mainnet assets. Sending other network tokens may result in permanent loss.</p>
+      </div>
+
+      <!-- Solana panel -->
+      <div class="receive-body hidden" id="recv-panel-sol">
+        <div id="inline-qr-wrap-sol">
+          <canvas id="inline-qr-canvas-sol" width="180" height="180"></canvas>
+        </div>
+        <code id="recv-sol-addr">LOADING...</code>
+        <div style="display:flex;gap:10px;flex-wrap:wrap;justify-content:center">
+          <button class="btn-ghost btn-sm" onclick="copyAddr('recv-sol-addr')">COPY ADDRESS</button>
+          <button class="btn-ghost btn-sm" onclick="openQR('sol')">FULLSCREEN QR</button>
+        </div>
+        <div style="display:flex;gap:6px;flex-wrap:wrap;justify-content:center">
+          <span class="chain-badge chain-sol" style="font-size:7px">SOL</span>
+          <span class="chain-badge chain-sol" style="font-size:7px">SPL TOKENS</span>
+        </div>
+        <p class="receive-warning">Send only Solana Mainnet assets (SOL or SPL tokens). Do not send BEP-20 tokens to this address.</p>
+      </div>
+    </section>
+
+    <!-- ── COMPETE + HOLD GRID ─────────────────────────────────────── -->
+    <div class="wcard-grid-2">
+
+      <!-- Competition card -->
+      <section class="wcard">
+        <div class="wcard-head">
+          <div>
+            <p class="eyebrow">BNB HACK COMPETITION</p>
+            <h2>Status</h2>
+          </div>
+          <span class="tag" id="compete-tag">CHECKING</span>
+        </div>
+        <div class="compete-stats">
+          <div><span>REGISTRATION</span><strong id="comp-registered">—</strong></div>
+          <div><span>DEADLINE</span><strong id="comp-deadline">—</strong></div>
+          <div><span>BNB (GAS)</span><strong id="comp-bnb">—</strong></div>
+          <div><span>USDT (CAPITAL)</span><strong id="comp-usdt">—</strong></div>
+        </div>
+        <div class="compete-progress"><i id="compete-progress-bar" style="width:0%"></i></div>
+        <div class="cc-item" id="cc-funded"><i></i><span>Wallet funded (BNB + USDT)</span><b>REQUIRED</b></div>
+        <div class="cc-item" id="cc-reg"><i></i><span>Registered on-chain</span><b>REQUIRED</b></div>
+        <div class="cc-item" id="cc-key"><i></i><span>Self-custody integrity</span><b>+25 PTS</b></div>
+        <div class="cc-item" id="cc-loop"><i></i><span>Full agent trade loop</span><b>+25 PTS</b></div>
+        <div class="cc-item cc-ok" id="cc-hold"><i></i><span>Hold mode / capital defense</span><b>ACTIVE</b></div>
+        <div style="margin-top:16px;display:flex;gap:10px;align-items:center;flex-wrap:wrap">
+          <button class="btn-ghost" id="register-btn" type="button" disabled>REGISTER ON-CHAIN</button>
+          <span id="register-status" class="compete-note">Fund wallet first</span>
+        </div>
+      </section>
+
+      <!-- Hold mode card -->
+      <section class="wcard">
+        <div class="wcard-head">
+          <div>
+            <p class="eyebrow">CAPITAL DEFENSE</p>
+            <h2>Defensive hold mode</h2>
+          </div>
+          <label class="toggle-switch">
+            <input type="checkbox" id="hold-mode-toggle2">
+            <span class="toggle-track"></span>
+            <span class="toggle-label" id="hold-mode-label2">OFF</span>
+          </label>
+        </div>
+        <p class="wcard-desc">When active, the signal scanner still runs and every opportunity is evaluated — but no new positions are opened. Capital stays in USDT. Use during unfavorable market conditions or before major events.</p>
+        <div class="hold-stats">
+          <div><span>CURRENT MODE</span><strong id="hold-current-mode">Loading...</strong></div>
+          <div><span>AUTO-SIGNAL</span><strong id="hold-auto-signal">—</strong></div>
+          <div><span>USDT CAPITAL</span><strong id="hold-capital">—</strong></div>
+          <div><span>POSITIONS BLOCKED</span><strong id="hold-blocked">—</strong></div>
+        </div>
+        <div id="hold-banner" class="hidden hold-banner-box">
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none"><path d="M8 1L2 3.5v4.2c0 2.8 2.2 4.8 6 5.3 3.8-.5 6-2.5 6-5.3V3.5L8 1z" fill="rgba(255,195,92,.15)" stroke="#ffc35c" stroke-width="1.3"/></svg>
+          Defensive hold active — scanner running, positions paused. USDT capital preserved.
+        </div>
+      </section>
+    </div>
+
+    <!-- ── SELF-CUSTODY INTEGRITY (25 pts) ────────────────────────── -->
+    <section class="wcard">
+      <div class="wcard-head">
+        <div>
+          <p class="eyebrow">SELF-CUSTODY INTEGRITY / 25 POINTS</p>
+          <h2>Private key never leaves this device</h2>
+        </div>
+        <span class="custody-badge">
+          <svg width="12" height="12" viewBox="0 0 16 16" fill="none"><path d="M8 1L2 3.5v4.2c0 2.8 2.2 4.8 6 5.3 3.8-.5 6-2.5 6-5.3V3.5L8 1z" fill="rgba(105,255,173,.18)" stroke="#69ffad" stroke-width="1.3"/><path d="M5.5 8l1.8 1.8L10.5 6.5" stroke="#69ffad" stroke-width="1.4" stroke-linecap="round"/></svg>
+          KEY SECURED
+        </span>
+      </div>
+      <div class="custody-chain-bar">
+        <span class="custody-step">Market Signal</span>
+        <span class="custody-sep">→ INTENT ONLY →</span>
+        <span class="custody-step">AI Router</span>
+        <span class="custody-sep">→ APPROVED INTENT →</span>
+        <span class="custody-step">Risk Gate</span>
+        <span class="custody-sep">→ SIGNED REQUEST →</span>
+        <span class="custody-step custody-key">⬡ TWAK LOCAL VAULT</span>
+        <span class="custody-sep">→ TX BROADCAST →</span>
+        <span class="custody-step">BNB Smart Chain</span>
+      </div>
+      <div class="custody-facts-grid">
+        <div class="cf-item cf-ok"><i></i>Private key in TWAK encrypted local keystore only</div>
+        <div class="cf-item cf-ok"><i></i>No key or mnemonic passes through this dashboard</div>
+        <div class="cf-item cf-ok"><i></i>No raw key in any API request, response, or log</div>
+        <div class="cf-item cf-ok"><i></i>Signing authority stays local — agent receives approval or rejection only</div>
+        <div class="cf-item cf-ok"><i></i>Emergency stop + live authorization gate block all execution paths</div>
+        <div class="cf-item" id="custody-heartbeat-fact"><i></i><span id="heartbeat-proof-copy">Signed heartbeat: checking...</span></div>
+      </div>
+      <div class="custody-footer">
+        <button class="btn-ghost btn-sm" id="sign-heartbeat-btn" type="button">SIGN HEARTBEAT</button>
+        <span class="custody-badge" style="background:transparent;border-color:rgba(80,230,255,.2);color:var(--muted);font-size:7px" id="custody-proof-copy">Proof: loading...</span>
+      </div>
+    </section>
+
+    <!-- ── RECOVERY PHRASE ────────────────────────────────────────── -->
+    <section class="wcard">
+      <div class="wcard-head">
+        <div>
+          <p class="eyebrow">KEY BACKUP / MOBILE IMPORT</p>
+          <h2>Recovery phrase export</h2>
+        </div>
+        <span class="chain-badge tag-amber">LOCAL KEYCHAIN</span>
+      </div>
+      <p class="wcard-desc">Password is retrieved from the OS keychain — never typed into this UI. The phrase is decrypted locally and displayed once for 60 seconds, then wiped from the browser. It is never logged or transmitted off-device.</p>
+
+      <div class="recovery-warning" style="margin-bottom:18px">
+        <svg viewBox="0 0 16 16" fill="none"><path d="M8 2L1.5 13.5h13L8 2z" stroke="#ffc35c" stroke-width="1.3" stroke-linejoin="round"/><line x1="8" y1="7" x2="8" y2="10" stroke="#ffc35c" stroke-width="1.4" stroke-linecap="round"/><circle cx="8" cy="12" r=".7" fill="#ffc35c"/></svg>
+        <span>Write the words on paper. Do not screenshot, photograph, copy to clipboard, or share with anyone. Anyone with this phrase controls all funds on all chains permanently.</span>
+      </div>
+
+      <!-- Idle state -->
+      <div id="phrase-idle">
+        <div class="recovery-steps" style="margin-bottom:16px">
+          <div class="recovery-step">
+            <span>1</span>
+            <div>
+              <strong>Reveal recovery phrase</strong>
+              <small>Password is pulled from the OS keychain automatically — no typing required. Phrase appears for 60 seconds then is wiped.</small>
+            </div>
+          </div>
+          <div class="recovery-step">
+            <span>2</span>
+            <div>
+              <strong>Import into Trust Wallet mobile</strong>
+              <small><strong style="color:var(--ink)">Settings → Wallets → Add Wallet → Import → Recovery Phrase</strong>. Select Multi-Coin or BNB Smart Chain.</small>
+            </div>
+          </div>
+          <div class="recovery-step">
+            <span>3</span>
+            <div>
+              <strong>Verify address matches</strong>
+              <small>Trust Wallet must show <code id="recovery-verify-addr" style="color:var(--cyan);font-size:9px">LOADING...</code></small>
+            </div>
+          </div>
+        </div>
+        <button class="btn-ghost" id="reveal-phrase-btn" type="button" style="border-color:var(--amber);color:var(--amber)">
+          REVEAL RECOVERY PHRASE
+        </button>
+      </div>
+
+      <!-- Revealed state (hidden until decryption succeeds) -->
+      <div id="phrase-revealed" class="hidden">
+        <div id="phrase-countdown-bar" style="height:3px;background:var(--line);margin-bottom:16px;border-radius:2px">
+          <div id="phrase-countdown-fill" style="height:100%;background:var(--amber);border-radius:2px;width:100%;transition:width 1s linear"></div>
+        </div>
+        <p style="font:750 9px ui-monospace,monospace;letter-spacing:.1em;color:var(--amber);margin:0 0 14px">
+          VISIBLE FOR <span id="phrase-timer">60</span>s — WRITE THESE DOWN NOW
+        </p>
+        <div id="phrase-word-grid" style="display:grid;grid-template-columns:1fr 1fr;gap:1px;background:var(--line);margin-bottom:16px"></div>
+        <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-bottom:14px">
+          <span style="font:9px ui-monospace,monospace;color:var(--muted)">Created: <span id="phrase-created"></span></span>
+          <button class="btn-ghost btn-sm" id="phrase-hide-btn" type="button">HIDE NOW</button>
+        </div>
+        <!-- Encryption proof chain — populated by JS after successful decrypt -->
+        <div id="phrase-proof" class="phrase-proof hidden"></div>
+      </div>
+
+      <!-- Error state -->
+      <div id="phrase-error" class="hidden" style="padding:14px 16px;border:1px solid rgba(255,195,92,.3);background:rgba(255,195,92,.04);font:10px/1.5 ui-monospace,monospace;color:var(--amber)">
+        <strong id="phrase-error-msg"></strong>
+      </div>
+    </section>
+
+    <!-- ── DUST SWEEP ─────────────────────────────────────────────── -->
+    <section class="wcard">
+      <div class="wcard-head">
+        <div>
+          <p class="eyebrow">DUST MANAGEMENT</p>
+          <h2>Consolidate micro-balances</h2>
+        </div>
+        <button class="btn-ghost btn-sm" id="scan-dust-btn2" type="button">SCAN</button>
+      </div>
+      <p class="wcard-desc">Token balances under $1.00 are dust — too small to trade but they clutter your portfolio. Sweep to BNB for gas or consolidate to USDT for the trading reserve.</p>
+      <div id="dust-list">
+        <div class="dust-empty">No dust detected — run a scan or all balances are above $1.00</div>
+      </div>
+      <div class="dust-actions hidden" id="dust-actions">
+        <button class="btn-ghost" id="sweep-bnb-btn" type="button" disabled>SWEEP TO BNB</button>
+        <span class="dust-note">Requires BNB for gas. Transactions execute through TWAK — authorized only when live execution is enabled.</span>
+      </div>
+    </section>
+
+  </div><!-- /.wallet-wrap -->
+  </main>
+
+  <footer class="site-footer">
+    <span>SELF-CUSTODY VAULT — PRIVATE KEY NEVER LEAVES THIS DEVICE</span>
+    <nav>
+      <a href="https://dorahacks.io/" target="_blank" rel="noreferrer">DoraHacks</a>
+      <a href="https://trustwallet.com/" target="_blank" rel="noreferrer">Trust Wallet</a>
+      <a href="https://www.bnbchain.org/" target="_blank" rel="noreferrer">BNB Chain</a>
+    </nav>
+  </footer>
+
+  <!-- QR Modal -->
+  <div id="qr-modal" class="qr-modal hidden" role="dialog" aria-modal="true" aria-label="QR Code">
+    <div class="qr-modal-backdrop" onclick="closeQR()"></div>
+    <div class="qr-modal-box">
+      <div class="qr-modal-header">
+        <span class="eyebrow" id="qr-modal-eyebrow">BSC MAINNET ADDRESS</span>
+        <button class="btn-ghost btn-sm" onclick="closeQR()" aria-label="Close">✕</button>
+      </div>
+      <div id="qr-canvas-wrap"><canvas id="qr-canvas"></canvas></div>
+      <code id="qr-addr-text"></code>
+      <button class="btn-ghost" onclick="copyQRAddr()">COPY ADDRESS</button>
+      <p class="qr-note">Scan to receive BEP-20 tokens on BSC Mainnet.<br>Send only compatible assets — wrong network = permanent loss.</p>
+    </div>
+  </div>
+
+  <div id="toast" class="toast"></div>
+  <script src="/kill-switch.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/qrcode@1.5.3/build/qrcode.min.js"></script>
+  <script src="/wallet.js"></script>
+</body>
+</html>

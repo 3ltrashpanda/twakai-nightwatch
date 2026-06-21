@@ -1,0 +1,16 @@
+[Unit]
+Description=TwakAI Key Level Scanner — fire every 5 minutes
+Documentation=file:///home/trashpanda/repos/ft_userdata/docs/night-watch-control-plane.md
+Requires=twakai-key-levels.service
+
+[Timer]
+# 30s after boot so market-data worker has time to establish connections
+OnBootSec=30
+# Then every 5 minutes
+OnUnitActiveSec=5min
+# Persist across reboots — catches up missed runs on next boot
+Persistent=true
+Unit=twakai-key-levels.service
+
+[Install]
+WantedBy=twakai.target

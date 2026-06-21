@@ -1,0 +1,481 @@
+---
+services:
+  freqtrade:
+    image: freqtradeorg/freqtrade:stable
+    # image: freqtradeorg/freqtrade:develop
+    # Use plotting image
+    # image: freqtradeorg/freqtrade:develop_plot
+    # # Enable GPU Image and GPU Resources (only relevant for freqAI)
+    # # Make sure to uncomment the whole deploy section
+    # deploy:
+    #   resources:
+    #     reservations:
+    #       devices:
+    #         - driver: nvidia
+    #           count: 1
+    #           capabilities: [gpu]
+    # Build step - only needed when additional dependencies are needed
+    # build:
+    #   context: .
+    #   dockerfile: "./docker/Dockerfile.custom"
+    restart: unless-stopped
+    container_name: freqtrade
+    volumes:
+      - "./user_data:/freqtrade/user_data"
+    dns:
+      - 1.1.1.1
+      - 8.8.8.8
+    # Expose api on port 8080 (localhost only)
+    # Please read the https://www.freqtrade.io/en/stable/rest-api/ documentation
+    # for more information.
+    ports:
+      - "127.0.0.1:9090:8080"
+    environment:
+      FREQTRADE__API_SERVER__JWT_SECRET_KEY: "${FREQTRADE_API_JWT_SECRET}"
+      FREQTRADE__API_SERVER__WS_TOKEN: "${FREQTRADE_API_WS_TOKEN}"
+      EVENT_ROUTE_MAX_AGE_SECONDS: "1800"
+      EVENT_MARKET_DATA_MAX_AGE_SECONDS: "1800"
+      EVENT_KEY_LEVEL_MAX_AGE_SECONDS: "600"
+    # Default command used when running `docker compose up`
+    command: >
+      trade
+      --logfile /freqtrade/user_data/logs/freqtrade.log
+      --db-url sqlite:////freqtrade/user_data/routed_tradesv3.sqlite
+      --config /freqtrade/user_data/config.json
+      --strategy RoutedEventStrategy
+
+  confirmation-collector:
+    image: freqtradeorg/freqtrade:stable
+    profiles: ["signals"]
+    restart: unless-stopped
+    working_dir: /workspace
+    volumes:
+      - ".:/workspace"
+      - "${HOME}/.twak/credentials.json:/run/secrets/twak-credentials.json:ro"
+    environment:
+      CMC_API_KEY: "${CMC_API_KEY:-}"
+      COINGECKO_API_KEY: "${COINGECKO_API_KEY:-}"
+    dns:
+      - 1.1.1.1
+      - 8.8.8.8
+    entrypoint: ["/usr/bin/bash", "-lc"]
+    command:
+      - >-
+        PYTHONPATH=/workspace python -u scripts/run_confirmation_collector.py
+        --interval 900 --
+        --config ${CONFIRMATION_CONFIG:-user_data/signals/sources.json}
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - scripts/check_signal_freshness.py
+        - --confirmation-file
+        - user_data/signals/confirmations.jsonl
+        - --confirmation-max-age
+        - "1800"
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 120s
+
+  bnb-agent-server:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.custom
+    image: twakai-agent:local
+    profiles: ["competition"]
+    restart: unless-stopped
+    working_dir: /workspace
+    volumes:
+      - ".:/workspace"
+    ports:
+      - "127.0.0.1:8003:8003"
+    dns:
+      - 1.1.1.1
+      - 8.8.8.8
+    entrypoint: ["/usr/bin/bash", "-lc"]
+    command:
+      - >-
+        PYTHONPATH=/workspace python -u scripts/run_bnb_agent_server.py
+        --host 0.0.0.0
+        --port 8003
+        --agent-url http://bnb-agent-server:8003
+        --root /workspace
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import json,urllib.request; p=json.load(urllib.request.urlopen('http://127.0.0.1:8003/health', timeout=5)); raise SystemExit(0 if p.get('status')=='ok' else 1)"
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+
+  event-router:
+    image: freqtradeorg/freqtrade:stable
+    profiles: ["signals"]
+    restart: unless-stopped
+    working_dir: /workspace
+    volumes:
+      - ".:/workspace"
+    dns:
+      - 1.1.1.1
+      - 8.8.8.8
+    entrypoint: ["/usr/bin/bash", "-lc"]
+    command:
+      - >-
+        PYTHONPATH=/workspace python -u scripts/run_event_router.py
+        --interval 900 --initial-delay 90 --refresh-data
+        --config user_data/config.json --
+        --fingerprint-dir user_data/signals/router
+        --output-dir user_data/signals/router
+        --live-candle-limit 5000
+        --market-data-max-age 1800
+        --confirmation-file user_data/signals/confirmations.jsonl
+        --strategy-policy-file user_data/signals/strategy_policy.json
+        --intent-config user_data/signals/sources.json
+        --competition-config user_data/signals/competition.json
+        --pair AAVE/USDT
+        --pair ADA/USDT
+        --pair AVAX/USDT
+        --pair BCH/USDT
+        --pair BNB/USDT
+        --pair BTC/USDT
+        --pair DOGE/USDT
+        --pair DOT/USDT
+        --pair ETH/USDT
+        --pair HBAR/USDT
+        --pair LINK/USDT
+        --pair LTC/USDT
+        --pair NEAR/USDT
+        --pair PEPE/USDT
+        --pair SOL/USDT
+        --pair SUI/USDT
+        --pair TRX/USDT
+        --pair UNI/USDT
+        --pair XLM/USDT
+        --pair XRP/USDT
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - scripts/check_signal_freshness.py
+        - --route-file
+        - user_data/signals/router/route_snapshot.json
+        - --route-max-age
+        - "1800"
+        - --market-max-age
+        - "1800"
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 180s
+
+  paper-position-monitor:
+    image: freqtradeorg/freqtrade:stable
+    profiles: ["paper"]
+    restart: "no"
+    working_dir: /workspace
+    volumes:
+      - ".:/workspace"
+    dns:
+      - 1.1.1.1
+      - 8.8.8.8
+    entrypoint: ["/usr/bin/bash", "-lc"]
+    command:
+      - "PYTHONPATH=/workspace python -u scripts/run_paper_position_monitor.py --help"
+
+  cmc-scanner-0: &cmc-scanner
+    image: freqtradeorg/freqtrade:stable
+    profiles: ["signals"]
+    restart: unless-stopped
+    working_dir: /workspace
+    volumes:
+      - ".:/workspace"
+    entrypoint: ["/usr/bin/bash", "-lc"]
+    command:
+      - "while true; do PYTHONPATH=/workspace python -u scripts/run_cmc_scanner_shard.py --shard-index 0 --shard-count 4 --threads 8; sleep 300; done"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os,time; p='user_data/signals/cmc_skills/shards/shard-0.json'; raise SystemExit(0 if os.path.exists(p) and time.time()-os.path.getmtime(p)<600 else 1)"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+
+  cmc-scanner-1:
+    <<: *cmc-scanner
+    command:
+      - "while true; do PYTHONPATH=/workspace python -u scripts/run_cmc_scanner_shard.py --shard-index 1 --shard-count 4 --threads 8; sleep 300; done"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os,time; p='user_data/signals/cmc_skills/shards/shard-1.json'; raise SystemExit(0 if os.path.exists(p) and time.time()-os.path.getmtime(p)<600 else 1)"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+
+  cmc-scanner-2:
+    <<: *cmc-scanner
+    command:
+      - "while true; do PYTHONPATH=/workspace python -u scripts/run_cmc_scanner_shard.py --shard-index 2 --shard-count 4 --threads 8; sleep 300; done"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os,time; p='user_data/signals/cmc_skills/shards/shard-2.json'; raise SystemExit(0 if os.path.exists(p) and time.time()-os.path.getmtime(p)<600 else 1)"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+
+  cmc-scanner-3:
+    <<: *cmc-scanner
+    command:
+      - "while true; do PYTHONPATH=/workspace python -u scripts/run_cmc_scanner_shard.py --shard-index 3 --shard-count 4 --threads 8; sleep 300; done"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os,time; p='user_data/signals/cmc_skills/shards/shard-3.json'; raise SystemExit(0 if os.path.exists(p) and time.time()-os.path.getmtime(p)<600 else 1)"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 30s
+
+  cmc-scanner-aggregator:
+    image: freqtradeorg/freqtrade:stable
+    profiles: ["signals"]
+    restart: unless-stopped
+    working_dir: /workspace
+    volumes:
+      - ".:/workspace"
+    depends_on:
+      - cmc-scanner-0
+      - cmc-scanner-1
+      - cmc-scanner-2
+      - cmc-scanner-3
+    entrypoint: ["/usr/bin/bash", "-lc"]
+    command:
+      - >-
+        PYTHONPATH=/workspace python -u scripts/aggregate_cmc_scanner_shards.py
+        --shard-count 4 --interval 60
+    healthcheck:
+      test: ["CMD", "python", "-c", "import os,time; p='user_data/signals/cmc_skills/all_pairs_scanner.json'; raise SystemExit(0 if os.path.exists(p) and time.time()-os.path.getmtime(p)<180 else 1)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 45s
+
+  signal-snapshot-ingester:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.custom
+    image: twakai-agent:local
+    profiles: ["signals"]
+    restart: unless-stopped
+    working_dir: /workspace
+    volumes:
+      - ".:/workspace"
+    environment:
+      SNAPSHOT_DATABASE_URL: "postgresql://event_user:${RESEARCH_DB_PASSWORD:-event_pass_change_me}@research-db:5432/event_research"
+    depends_on:
+      research-db:
+        condition: service_healthy
+      cmc-scanner-aggregator:
+        condition: service_started
+    entrypoint: ["/usr/bin/bash", "-lc"]
+    command:
+      - >-
+        PYTHONPATH=/workspace python -u scripts/run_signal_snapshot_ingestion.py
+        --interval 300
+    healthcheck:
+      test: ["CMD", "python", "-c", "import json,time; p=json.load(open('user_data/signals/snapshot_ingestion_health.json')); raise SystemExit(0 if p.get('status')=='ok' and time.time()-p.get('ingested_at',0)<600 else 1)"]
+      interval: 60s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+
+  trading-lab-workers:
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.custom
+    image: twakai-agent:local
+    profiles: ["signals"]
+    restart: unless-stopped
+    working_dir: /workspace
+    volumes:
+      - ".:/workspace"
+    depends_on:
+      signal-snapshot-ingester:
+        condition: service_started
+    dns:
+      - 1.1.1.1
+      - 8.8.8.8
+    entrypoint: ["/usr/bin/bash", "-lc"]
+    command:
+      - >-
+        PYTHONPATH=/workspace python -u scripts/run_trading_lab_workers.py
+        --root /workspace
+        --interval 30
+    healthcheck:
+      test: ["CMD", "python", "-c", "import json,time; p=json.load(open('user_data/signals/token_worker_health.json')); raise SystemExit(0 if p.get('alive_count',0)>0 and time.time()-p.get('checked_at',0)<120 else 1)"]
+      interval: 30s
+      timeout: 10s
+      retries: 3
+      start_period: 60s
+
+  # ---------------------------------------------------------------------------
+  # Tiered + sharded ingestion (Phase 1). See docs/architecture-tiered-sharded.md.
+  # ALL services below are behind the NEW `tiered` profile so they NEVER auto-start
+  # with signals/paper/live/competition. They are a PARALLEL deployment for
+  # validation + future cutover -- the live systemd `twakai-*` units remain the
+  # source of truth until the documented cutover is executed.
+  #
+  # DO NOT `docker compose --profile tiered up` the ingest shards while the
+  # systemd twakai-market-data worker is running: both would write the same
+  # sqlite and double-ingest. Validate with `--profile tiered config` + build.
+  # ---------------------------------------------------------------------------
+
+  # Oneshot init: full backfill + feathers, then full mapping/fingerprint rebuild.
+  # Idempotent (INSERT OR IGNORE candle storage; rebuild replays deterministically).
+  # Other tiers depend on its successful completion.
+  bootstrap: &tiered-base
+    build:
+      context: .
+      dockerfile: docker/Dockerfile.custom
+    image: twakai-agent:local
+    profiles: ["tiered"]
+    restart: "no"
+    working_dir: /workspace
+    volumes:
+      - ".:/workspace"
+    dns:
+      - 1.1.1.1
+      - 8.8.8.8
+    entrypoint: ["/usr/bin/bash", "-lc"]
+    command:
+      - >-
+        PYTHONPATH=/workspace python -u scripts/backfill_history.py --full --feathers
+        && PYTHONPATH=/workspace python -u scripts/run_ingest_rebuild.py
+
+  # Sharded live market-data workers. Each owns a disjoint subset of pairs
+  # (all timeframes together) via balanced round-robin over the sorted enabled
+  # pairs (no-address coins are excluded by being disabled in market_watch_config).
+  # CPU-capped and lower-priority than the router.
+  ingest-shard-0: &ingest-shard
+    <<: *tiered-base
+    restart: unless-stopped
+    depends_on:
+      bootstrap:
+        condition: service_completed_successfully
+    command:
+      - "PYTHONPATH=/workspace python -u scripts/run_market_data_worker.py --shard-index 0 --shard-count 4"
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 1g
+        reservations:
+          cpus: "0.25"
+    cpu_shares: 256
+
+  ingest-shard-1:
+    <<: *ingest-shard
+    command:
+      - "PYTHONPATH=/workspace python -u scripts/run_market_data_worker.py --shard-index 1 --shard-count 4"
+
+  ingest-shard-2:
+    <<: *ingest-shard
+    command:
+      - "PYTHONPATH=/workspace python -u scripts/run_market_data_worker.py --shard-index 2 --shard-count 4"
+
+  ingest-shard-3:
+    <<: *ingest-shard
+    command:
+      - "PYTHONPATH=/workspace python -u scripts/run_market_data_worker.py --shard-index 3 --shard-count 4"
+
+  # Latency-sensitive router/execution tier. HIGH cpu_shares and a CPU
+  # reservation (0.5) strictly greater than each ingest shard (0.25) so the
+  # Claude router subprocess is never starved -- this fixes the timeout misses.
+  router:
+    <<: *tiered-base
+    restart: unless-stopped
+    depends_on:
+      bootstrap:
+        condition: service_completed_successfully
+    ports:
+      - "0.0.0.0:8787:8787"
+    command:
+      - "PYTHONPATH=/workspace python -u scripts/run_control_dashboard.py --host 0.0.0.0 --port 8787"
+    deploy:
+      resources:
+        limits:
+          cpus: "3.0"
+          memory: 2g
+        reservations:
+          cpus: "0.5"
+    cpu_shares: 1024
+
+  # Phase 2: dedicated Postgres for the hot market_structure store. Removes the
+  # single-writer sqlite bottleneck so multiple ingest shards can write
+  # concurrently. Behind the `tiered` profile (never auto-starts). NOT yet the
+  # source of truth — migrate with scripts/migrate_market_to_postgres.py and
+  # cut the app over via MARKET_DB_URL only after parity is validated.
+  market-db:
+    image: postgres:16-alpine
+    profiles: ["tiered"]
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: market_structure
+      POSTGRES_USER: market_user
+      POSTGRES_PASSWORD: "${MARKET_DB_PASSWORD:-market_pass_change_me}"
+    ports:
+      - "127.0.0.1:5435:5432"
+    volumes:
+      - market_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U market_user -d market_structure"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  research-db:
+    image: postgres:16-alpine
+    profiles: ["research", "signals"]
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: event_research
+      POSTGRES_USER: event_user
+      POSTGRES_PASSWORD: "${RESEARCH_DB_PASSWORD:-event_pass_change_me}"
+    ports:
+      - "127.0.0.1:5433:5432"
+    volumes:
+      - research_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U event_user -d event_research"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  # Dedicated Postgres instance for live (real-money) trade positions.
+  # Kept separate from research-db so there is zero schema/data bleed.
+  # Start with: docker compose --profile live up -d live-db
+  live-db:
+    image: postgres:16-alpine
+    profiles: ["live"]
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: live_trades
+      POSTGRES_USER: live_user
+      POSTGRES_PASSWORD: "${LIVE_DB_PASSWORD:-live_pass_change_me}"
+    ports:
+      - "127.0.0.1:5434:5432"
+    volumes:
+      - live_postgres_data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U live_user -d live_trades"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+volumes:
+  research_postgres_data:
+  live_postgres_data:
+  market_postgres_data:

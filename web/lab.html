@@ -1,0 +1,261 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>TwakAI - Strategy Lab</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <canvas id="chain-field" aria-hidden="true"></canvas>
+  <div class="noise"></div><div class="scanline"></div>
+  <header class="compact-header">
+    <div class="brand-block">
+      <p class="eyebrow">FREQTRADE RESEARCH AND FORENSICS</p>
+      <h1><span>TwakAI</span> - Lab</h1>
+      <p class="sponsor-subtitle">Powered by <a href="https://coinmarketcap.com/" target="_blank" rel="noreferrer">CMC</a> + <a href="https://trustwallet.com/" target="_blank" rel="noreferrer">Trust Wallet</a> + <a href="https://github.com/bnb-chain/bnbagent-sdk" target="_blank" rel="noreferrer">BNB AI Agent SDK</a></p>
+    </div>
+    <div class="status-pill online"><span></span> RESEARCH NODE ONLINE</div>
+  </header>
+  <nav class="app-nav">
+    <a href="/">CONTROL DECK</a>
+    <a href="/skills.html">TRADING SKILLS</a>
+    <a class="active" href="/lab.html">STRATEGY LAB</a>
+    <a href="/paper_stacks.html">PAPER STACKS</a>
+    <a href="/live_stacks.html">LIVE STACKS</a>
+    <a href="/agent.html">CODEX AGENT</a>
+    <a class="nav-vault-link" href="/wallet.html">
+      <svg class="nav-vault-svg" viewBox="0 0 20 20" fill="none" aria-hidden="true"><circle cx="10" cy="10" r="7.5" stroke="currentColor" stroke-width="1.2"/><ellipse cx="10" cy="10" rx="7.5" ry="3.2" stroke="currentColor" stroke-width="0.9" stroke-dasharray="4 3" class="vault-eq"/><line x1="10" y1="2.5" x2="10" y2="17.5" stroke="currentColor" stroke-width="0.9"/><circle cx="10" cy="10" r="2" fill="currentColor"/></svg>VAULT
+    </a>
+  </nav>
+  <main>
+    <section class="lab-grid">
+      <article class="panel backtest-launcher">
+        <p class="eyebrow">BOUNDED FREQTRADE RUNNER</p>
+        <h2>Launch strategy test</h2>
+        <form id="backtest-form" class="backtest-form">
+          <label>Strategy<select id="backtest-strategy"></select></label>
+          <label>Timeframe<select id="backtest-timeframe"></select></label>
+          <label>Date range<input id="backtest-timerange" value="20251001-20260601" pattern="[0-9]{8}-[0-9]{8}"></label>
+          <fieldset><legend>Token pairs</legend><div class="pair-selector" id="pair-selector"></div></fieldset>
+          <div id="strategy-control-panel" class="strategy-control-panel"></div>
+          <div class="stack-action-row">
+            <button class="primary" id="save-strategy-controls" type="button">Save controls</button>
+            <button class="secondary" id="reset-strategy-controls" type="button">Revert defaults</button>
+            <button class="secondary" id="add-paper-stack" type="button">Add to paper stack</button>
+            <button class="secondary" id="add-live-stack" type="button">Add to live stack</button>
+          </div>
+          <button class="primary" type="submit">Run Freqtrade backtest</button>
+        </form>
+      </article>
+      <article class="panel job-panel">
+        <p class="eyebrow">RESEARCH QUEUE</p>
+        <h2>Backtest jobs</h2>
+        <div id="job-list" class="job-list"></div>
+      </article>
+    </section>
+    <section class="stack-grid">
+      <article class="panel stack-workbench">
+        <div class="panel-heading"><div><p class="eyebrow">PAPER SKILL STACKS</p><h2>Simulated agent stack</h2></div><button class="primary compact-action" data-new-stack="paper" type="button">NEW</button></div>
+        <div id="paper-stack-board" class="stack-board"></div>
+      </article>
+      <article class="panel stack-workbench">
+        <div class="panel-heading"><div><p class="eyebrow">LIVE SKILL STACKS</p><h2>TWAK candidate stack</h2></div><button class="primary compact-action" data-new-stack="live" type="button">NEW</button></div>
+        <div id="live-stack-board" class="stack-board"></div>
+      </article>
+    </section>
+    <section class="panel stack-passport-workbench">
+      <div class="panel-heading">
+        <div><p class="eyebrow">STACK ROUTE PASSPORTS</p><h2>Grouped evaluator output</h2></div>
+        <button class="primary" id="run-stack-evaluator" type="button">Evaluate stacks</button>
+      </div>
+      <div class="report-metrics" id="stack-eval-summary"></div>
+      <div id="stack-passport-table" class="data-table wide-table"></div>
+    </section>
+    <section class="panel paper-workbench">
+      <div class="panel-heading">
+        <div><p class="eyebrow">LIVE PAPER OPERATIONS</p><h2>Paper position monitors</h2></div>
+        <div class="detail-actions">
+          <button class="primary" id="toggle-paper-trading" type="button">Toggle paper</button>
+          <button class="danger" id="clear-paper-positions" type="button">Clear open positions</button>
+        </div>
+      </div>
+      <p class="section-explainer">Strategy Lab paper positions are simulated overlay positions with their own PnL, monitor records, and no exchange orders. They are stored in separate `paper_positions` / `paper_events` tables under `user_data/agent/paper_trading.sqlite`; they do not share the Freqtrade dry-run trade table.</p>
+      <div class="report-metrics" id="paper-summary"></div>
+      <form id="paper-position-form" class="backtest-form">
+        <label>Pair<select id="paper-pair"></select></label>
+        <label>Strategy<select id="paper-strategy"></select></label>
+        <label>Entry price<input id="paper-entry-price" type="number" min="0" step="0.00000001" required></label>
+        <label>Notional USD<input id="paper-notional" type="number" min="0" step="0.01" value="25"></label>
+        <label>Fingerprint<input id="paper-fingerprint" placeholder="event_vwap_reclaim"></label>
+        <button class="primary" type="submit">Open paper position</button>
+      </form>
+      <div id="paper-positions" class="data-table wide-table"></div>
+    </section>
+    <section class="panel router-policy-workbench">
+      <div class="panel-heading">
+        <div><p class="eyebrow">ROUTER MATRIX CONTROL</p><h2>Manual strategy and fingerprint overrides</h2></div>
+        <div class="detail-actions">
+          <button class="primary" id="run-auto-router-policy" type="button">Generate auto proposals</button>
+          <button class="danger" id="apply-auto-router-policy" type="button">Apply auto proposals</button>
+        </div>
+      </div>
+      <p class="section-explainer">Use this to promote, improve, quarantine, or discard a strategy globally or for a single pair. Fingerprint lists are comma-separated event names that adjust current price-action routing without changing strategy code.</p>
+      <form id="router-policy-form" class="backtest-form">
+        <label>Pair scope<select id="router-policy-pair"><option value="">Global</option></select></label>
+        <label>Strategy<select id="router-policy-strategy"></select></label>
+        <label>Decision<select id="router-policy-decision"><option>promote</option><option>improve</option><option>quarantine</option><option>discard</option></select></label>
+        <label>Score multiplier<input id="router-policy-multiplier" type="number" min="0" max="5" step="0.05" value="1"></label>
+        <label>Promote fingerprints<input id="router-policy-promote" placeholder="event_vwap_reclaim,event_pivot_reclaim"></label>
+        <label>Demote fingerprints<input id="router-policy-demote" placeholder="event_failed_breakdown_reclaim"></label>
+        <label>Disable fingerprints<input id="router-policy-disable" placeholder="event_range_breakdown"></label>
+        <button class="primary" type="submit">Apply router override</button>
+      </form>
+      <h3>Auto policy proposals</h3>
+      <div id="router-policy-proposals" class="data-table wide-table"></div>
+      <h3>Active policy</h3>
+      <div id="router-policy-table" class="data-table wide-table"></div>
+    </section>
+    <section class="panel ingestion-workbench">
+      <div class="panel-heading">
+        <div><p class="eyebrow">POINT-IN-TIME RESEARCH MEMORY</p><h2>Sponsor signal ingestion</h2></div>
+        <span class="tag" id="ingestion-status">WAITING</span>
+      </div>
+      <div class="report-metrics" id="ingestion-metrics"></div>
+      <div id="zone-metrics" style="margin-top:14px"></div>
+    </section>
+    <section class="panel registry-workbench">
+      <div class="panel-heading">
+        <div>
+          <p class="eyebrow">SELF-CUSTODY EXECUTION IDENTITY</p>
+          <h2>Competition asset proof chain</h2>
+        </div>
+        <span class="tag registry-lock" id="registry-status">FAIL CLOSED</span>
+      </div>
+      <p class="section-explainer">Every trade must prove the same asset across CoinMarketCap, Trust Wallet, BNB Smart Chain, and PancakeSwap before TWAK may sign. A symbol match alone can never authorize execution.</p>
+      <div class="registry-flow" aria-label="Asset identity verification flow">
+        <article data-registry-stage="cmc"><span>01</span><strong>CMC ID</strong><small>Canonical market identity</small><i></i></article>
+        <article data-registry-stage="trust"><span>02</span><strong>TRUST WALLET</strong><small>Verified wallet asset</small><i></i></article>
+        <article data-registry-stage="bsc"><span>03</span><strong>BSC CONTRACT</strong><small>Chain-specific address</small><i></i></article>
+        <article data-registry-stage="pool"><span>04</span><strong>PANCAKESWAP</strong><small>Verified liquidity pool</small><i></i></article>
+        <article data-registry-stage="twak"><span>05</span><strong>TWAK SIGN</strong><small>Self-custody execution</small></article>
+      </div>
+      <div class="report-metrics" id="registry-metrics"></div>
+      <div class="registry-detail-grid">
+        <article>
+          <div class="registry-subhead"><span>SPONSOR PROOF COVERAGE</span><strong id="registry-proof-copy">WAITING FOR REGISTRY</strong></div>
+          <div id="registry-coverage" class="registry-coverage"></div>
+        </article>
+        <article>
+          <div class="registry-subhead">
+            <span>IDENTITY EXCEPTIONS</span>
+            <select id="registry-filter">
+              <option value="blocked">Blocked assets</option>
+              <option value="bsc">BSC verified</option>
+              <option value="trust">Trust Wallet verified</option>
+              <option value="all">All competition assets</option>
+            </select>
+          </div>
+          <div id="registry-table" class="data-table registry-table"></div>
+        </article>
+      </div>
+    </section>
+    <section class="panel report-workbench">
+      <div class="panel-heading">
+        <div><p class="eyebrow">STRATEGY EVIDENCE</p><h2>Scoped performance report</h2></div>
+        <div class="report-filters">
+          <select id="report-strategy-filter"><option value="">All strategies</option></select>
+          <select id="report-pair-filter"><option value="">All pairs</option></select>
+          <select id="report-sort">
+            <option value="date-desc">Newest runs</option>
+            <option value="date-asc">Oldest runs</option>
+            <option value="strategy">Strategy A-Z</option>
+            <option value="pair">Pair A-Z</option>
+          </select>
+          <select id="report-picker"></select>
+          <button class="danger" id="delete-report" type="button">Delete result</button>
+        </div>
+      </div>
+      <div class="report-metrics" id="report-metrics"></div>
+      <div class="chart-grid">
+        <article class="chart-card"><span>CUMULATIVE DAILY PROFIT</span><canvas id="equity-chart"></canvas></article>
+        <article class="chart-card"><span>PAIR PERFORMANCE</span><canvas id="pair-chart"></canvas></article>
+      </div>
+      <div class="report-detail-grid">
+        <article><h3>Pair breakdown</h3><div id="pair-report" class="data-table"></div></article>
+        <article><h3>Exit behavior</h3><div id="exit-report" class="data-table"></div></article>
+      </div>
+    </section>
+    <section class="panel level-workbench">
+      <div class="panel-heading">
+        <div><p class="eyebrow">MULTI-TIMEFRAME MARKET STRUCTURE</p><h2>Key level reaction map</h2></div>
+        <div class="report-filters"><select id="level-pair"></select></div>
+      </div>
+      <p class="section-explainer">Weekly and daily zones carry the most weight, followed by 4h and 1h. The 5m frame confirms timing. One-minute noise is excluded.</p>
+      <div id="level-summary" class="report-metrics"></div>
+      <div class="level-console">
+        <article class="level-visual"><span>PRICE ZONES / SIGNIFICANCE</span><canvas id="level-chart"></canvas></article>
+        <article><span class="level-label">CURRENT CONFIRMATION</span><div id="level-confirmation"></div><div id="level-table" class="data-table"></div></article>
+      </div>
+    </section>
+    <section class="panel ledger-workbench">
+      <div class="panel-heading"><div><p class="eyebrow">FREQTRADE DRY-RUN LEDGER</p><h2>Bot paper trade history</h2></div><span class="tag">SEPARATE FROM STRATEGY LAB PAPER</span></div>
+      <div class="ledger-filters"><select id="ledger-strategy"><option value="">All strategies</option></select><select id="ledger-pair"><option value="">All pairs</option></select></div>
+      <div id="trade-ledger" class="data-table wide-table"></div>
+    </section>
+  </main>
+  <dialog id="backtest-log-dialog" class="cyber-dialog backtest-log-dialog">
+    <div class="backtest-log-shell">
+      <div class="panel-heading">
+        <div><p class="eyebrow">FREQTRADE PROCESS OUTPUT</p><h2 id="backtest-log-title">Backtest log</h2></div>
+        <button id="close-backtest-log" class="dialog-close" type="button">X</button>
+      </div>
+      <div class="backtest-log-meta" id="backtest-log-meta"></div>
+      <pre id="backtest-log-content" class="backtest-log-content">Loading...</pre>
+      <div class="detail-actions">
+        <button id="refresh-backtest-log" class="primary" type="button">Refresh log</button>
+      </div>
+    </div>
+  </dialog>
+  <dialog id="stack-editor-dialog" class="cyber-dialog stack-editor-dialog">
+    <form id="stack-editor-form" method="dialog">
+      <div class="panel-heading">
+        <div><p class="eyebrow">STACK COMPOSER</p><h2 id="stack-editor-title">Edit stack</h2></div>
+        <button id="close-stack-editor" class="dialog-close" type="button">X</button>
+      </div>
+      <input id="stack-id" type="hidden">
+      <div class="stack-editor-grid">
+        <label>Name<input id="stack-name" required minlength="3" maxlength="60"></label>
+        <label>Mode<select id="stack-mode"><option value="paper">Paper</option><option value="live">Live candidate</option></select></label>
+        <label>Conflict policy<select id="stack-conflict"><option value="consensus">Consensus</option><option value="ranked">Ranked</option><option value="any_confirmed">Any confirmed</option></select></label>
+        <label class="stack-enabled-row"><span>Enabled</span><input id="stack-enabled" type="checkbox" checked></label>
+      </div>
+      <div class="stack-editor-columns">
+        <article>
+          <div class="registry-subhead"><span>STRATEGIES</span><strong>Independent voters</strong></div>
+          <div id="stack-strategy-options" class="stack-option-list"></div>
+        </article>
+        <article>
+          <div class="registry-subhead"><span>SKILLS</span><strong>Reusable capability links</strong></div>
+          <div id="stack-skill-options" class="stack-option-list"></div>
+        </article>
+      </div>
+      <article class="indicator-editor">
+        <div class="registry-subhead">
+          <span>INDICATOR OVERRIDES</span>
+          <button id="add-indicator-row" type="button">Add indicator</button>
+        </div>
+        <div id="indicator-override-list" class="indicator-override-list"></div>
+      </article>
+      <div class="detail-actions">
+        <button id="delete-stack" class="danger" type="button">Delete</button>
+        <button class="primary" type="submit">Save stack</button>
+      </div>
+    </form>
+  </dialog>
+  <footer class="site-footer"><span>DETAILED STRATEGY EVIDENCE FOR DORAHACKS</span><nav><a href="https://dorahacks.io/" target="_blank" rel="noreferrer">DoraHacks</a><a href="https://coinmarketcap.com/" target="_blank" rel="noreferrer">CoinMarketCap</a><a href="https://trustwallet.com/" target="_blank" rel="noreferrer">Trust Wallet</a><a href="https://www.bnbchain.org/" target="_blank" rel="noreferrer">BNB Chain</a><a href="https://www.freqtrade.io/" target="_blank" rel="noreferrer">Freqtrade</a></nav></footer>
+  <div id="toast" class="toast"></div>
+  <script src="/kill-switch.js"></script>
+  <script src="/lab.js"></script>
+</body>
+</html>

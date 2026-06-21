@@ -1,0 +1,6 @@
+# Optional competition-agent dependencies. The normal Freqtrade services do not
+# need these packages.
+bnbagent==0.3.4
+ddgs==9.14.4
+websocket-client==1.8.0
+psycopg2-binary>=2.9

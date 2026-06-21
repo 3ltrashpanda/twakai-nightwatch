@@ -1,0 +1,14 @@
+[Unit]
+Description=TwakAI Trading Agent (all services)
+Documentation=file:///home/trashpanda/repos/ft_userdata/docs/night-watch-control-plane.md
+# Pulling in this target starts every TwakAI service in dependency order:
+#   twakai-market-data  — Live Binance WS candles + fingerprint engine (always on)
+#   twakai-key-levels   — Key S/R zone scanner timer (every 5 min, writes pending_signals)
+#   twakai-signals      — Docker Compose signals profile
+#   twakai-freqtrade    — Freqtrade research bridge
+#   twakai-night-watch  — Control dashboard
+Wants=twakai-market-data.service twakai-key-levels.timer twakai-signals.service twakai-freqtrade.service twakai-night-watch.service
+After=twakai-market-data.service twakai-key-levels.timer twakai-signals.service twakai-freqtrade.service twakai-night-watch.service
+
+[Install]
+WantedBy=default.target

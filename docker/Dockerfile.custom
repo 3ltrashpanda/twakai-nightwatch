@@ -1,0 +1,7 @@
+FROM freqtradeorg/freqtrade:stable
+
+COPY requirements-agent.txt /tmp/requirements-agent.txt
+
+RUN pip install --no-cache-dir \
+    psycopg[binary]==3.2.13 \
+    -r /tmp/requirements-agent.txt

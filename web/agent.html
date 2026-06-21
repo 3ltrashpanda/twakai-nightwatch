@@ -1,0 +1,63 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>TwakAI - Codex Agent</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <canvas id="chain-field" aria-hidden="true"></canvas>
+  <div class="noise"></div><div class="scanline"></div>
+  <header class="compact-header">
+    <div class="brand-block">
+      <p class="eyebrow">OAUTH-BACKED NATURAL LANGUAGE CONSOLE</p>
+      <h1><span>TwakAI</span> - Agent</h1>
+      <p class="sponsor-subtitle">Powered by <a href="https://coinmarketcap.com/" target="_blank" rel="noreferrer">CMC</a> + <a href="https://trustwallet.com/" target="_blank" rel="noreferrer">Trust Wallet</a> + <a href="https://github.com/bnb-chain/bnbagent-sdk" target="_blank" rel="noreferrer">BNB AI Agent SDK</a></p>
+    </div>
+    <div class="status-pill" id="agent-status"><span></span> CHECKING CODEX</div>
+  </header>
+  <nav class="app-nav">
+    <a href="/">CONTROL DECK</a>
+    <a href="/skills.html">TRADING SKILLS</a>
+    <a href="/lab.html">STRATEGY LAB</a>
+    <a href="/paper_stacks.html">PAPER STACKS</a>
+    <a href="/live_stacks.html">LIVE STACKS</a>
+    <a class="active" href="/agent.html">CODEX AGENT</a>
+    <a class="nav-vault-link" href="/wallet.html">
+      <svg class="nav-vault-svg" viewBox="0 0 20 20" fill="none" aria-hidden="true"><circle cx="10" cy="10" r="7.5" stroke="currentColor" stroke-width="1.2"/><ellipse cx="10" cy="10" rx="7.5" ry="3.2" stroke="currentColor" stroke-width="0.9" stroke-dasharray="4 3" class="vault-eq"/><line x1="10" y1="2.5" x2="10" y2="17.5" stroke="currentColor" stroke-width="0.9"/><circle cx="10" cy="10" r="2" fill="currentColor"/></svg>VAULT
+    </a>
+  </nav>
+  <main class="agent-main">
+    <section class="panel agent-boundary">
+      <div><p class="eyebrow">PRIVATE AUTH BOUNDARY</p><h2>ChatGPT OAuth stays inside Codex CLI</h2></div>
+      <p>The browser receives no OAuth token. Each answer runs as an ephemeral, read-only Codex session against a redacted Night Watch snapshot. Trading and signing remain separate gated systems.</p>
+    </section>
+    <section class="agent-console">
+      <aside class="panel agent-prompts">
+        <p class="eyebrow">GROUND CONTROL</p>
+        <h2>Ask Night Watch</h2>
+        <button data-prompt="Summarize current risk, drawdown constraints, and anything blocking execution.">Risk briefing</button>
+        <button data-prompt="Which trading skills are active, and what is the scanner coverage?">Skill briefing</button>
+        <button data-prompt="Explain current route suppressions and the evidence needed to enable routes.">Route suppressions</button>
+        <button data-prompt="Compare the latest strategy reports and identify the strongest evidence, without authorizing a trade.">Research review</button>
+        <button data-prompt="Give me a competition readiness briefing with the highest priority next actions.">Competition readiness</button>
+      </aside>
+      <section class="panel chat-panel">
+        <div id="chat-stream" class="chat-stream">
+          <article class="chat-message agent-message"><span>NIGHT WATCH</span><p>Codex is connected to a redacted operational snapshot. Ask about risk, skills, routes, reports, or competition readiness.</p></article>
+        </div>
+        <form id="agent-form" class="agent-form">
+          <textarea id="agent-message" maxlength="2000" required placeholder="Ask Night Watch about the live system state..."></textarea>
+          <button class="primary" type="submit">Transmit to Codex</button>
+        </form>
+      </section>
+    </section>
+  </main>
+  <footer class="site-footer"><span>EPHEMERAL CODEX ANALYSIS FOR DORAHACKS</span><nav><a href="https://dorahacks.io/" target="_blank" rel="noreferrer">DoraHacks</a><a href="https://coinmarketcap.com/" target="_blank" rel="noreferrer">CoinMarketCap</a><a href="https://trustwallet.com/" target="_blank" rel="noreferrer">Trust Wallet</a></nav></footer>
+  <div id="toast" class="toast"></div>
+  <script src="/kill-switch.js"></script>
+  <script src="/lab.js"></script>
+  <script src="/agent.js"></script>
+</body>
+</html>

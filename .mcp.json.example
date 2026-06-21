@@ -1,0 +1,28 @@
+{
+  "mcpServers": {
+    "cmc-agent-hub": {
+      "url": "https://mcp.coinmarketcap.com/mcp",
+      "headers": {
+        "X-CMC-MCP-API-KEY": "${CMC_API_KEY}"
+      }
+    },
+    "twak": {
+      "command": "twak",
+      "args": [
+        "serve",
+        "--auto-lock",
+        "30"
+      ]
+    },
+    "bnbchain": {
+      "command": "npx",
+      "args": [
+        "-y",
+        "@bnb-chain/mcp@latest"
+      ],
+      "env": {
+        "BNBCHAIN_MCP_SKIP_TRANSFER_CONFIRMATION": "false"
+      }
+    }
+  }
+}

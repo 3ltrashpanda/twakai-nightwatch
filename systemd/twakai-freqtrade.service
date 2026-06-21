@@ -1,0 +1,29 @@
+[Unit]
+Description=TwakAI Freqtrade Research Bridge (dry-run, strategy lab, paper routing)
+Documentation=file:///home/trashpanda/repos/ft_userdata/docs/night-watch-control-plane.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=/home/trashpanda/repos/ft_userdata
+# Runs the freqtrade service (no profile — always in the default group).
+# The container has restart: unless-stopped so Docker handles individual
+# crashes; systemd restarts compose if the foreground process itself exits.
+ExecStart=docker compose up --no-deps --remove-orphans freqtrade
+ExecStop=docker compose stop freqtrade
+ExecReload=docker compose restart freqtrade
+Environment=HOME=/home/trashpanda
+Environment=PATH=/home/trashpanda/.npm-global/bin:/home/trashpanda/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PYTHONUNBUFFERED=1
+Restart=on-failure
+RestartSec=10
+TimeoutStartSec=120
+TimeoutStopSec=30
+KillMode=process
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=twakai-freqtrade
+
+[Install]
+WantedBy=twakai.target

@@ -1,0 +1,333 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>TwakAI - Night Watch</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <canvas id="chain-field" aria-hidden="true"></canvas>
+  <div class="noise"></div>
+  <div class="scanline"></div>
+  <header>
+    <div class="brand-block">
+      <p class="eyebrow">TRUST WALLET AUTONOMOUS CONTROL PLANE</p>
+      <h1><span>TwakAI</span> - Night Watch</h1>
+      <p class="sponsor-subtitle">Powered by <a href="https://coinmarketcap.com/" target="_blank" rel="noreferrer">CMC</a> + <a href="https://trustwallet.com/" target="_blank" rel="noreferrer">Trust Wallet</a> + <a href="https://github.com/bnb-chain/bnbagent-sdk" target="_blank" rel="noreferrer">BNB AI Agent SDK</a></p>
+    </div>
+    <div class="status-pill" id="system-status"><span></span> CONNECTING</div>
+  </header>
+  <nav class="app-nav">
+    <a class="active" href="/">CONTROL DECK</a>
+    <a href="/skills.html">TRADING SKILLS</a>
+    <a href="/lab.html">STRATEGY LAB</a>
+    <a href="/paper_stacks.html">PAPER STACKS</a>
+    <a href="/live_stacks.html">LIVE STACKS</a>
+    <a href="/agent.html">CODEX AGENT</a>
+    <a class="nav-vault-link" href="/wallet.html">
+      <svg class="nav-vault-svg" viewBox="0 0 20 20" fill="none" aria-hidden="true"><circle cx="10" cy="10" r="7.5" stroke="currentColor" stroke-width="1.2"/><ellipse cx="10" cy="10" rx="7.5" ry="3.2" stroke="currentColor" stroke-width="0.9" stroke-dasharray="4 3" class="vault-eq"/><line x1="10" y1="2.5" x2="10" y2="17.5" stroke="currentColor" stroke-width="0.9"/><circle cx="10" cy="10" r="2" fill="currentColor"/></svg>VAULT
+    </a>
+  </nav>
+
+  <div class="foreground-alert" id="foreground-alert" role="alertdialog" aria-live="assertive" hidden>
+    <div class="fg-alert-card">
+      <div class="fg-alert-icon" id="fg-alert-icon">!</div>
+      <div class="fg-alert-body">
+        <strong id="fg-alert-title">System alert</strong>
+        <p id="fg-alert-text">—</p>
+      </div>
+      <button class="fg-alert-dismiss" id="fg-alert-dismiss" aria-label="Dismiss alert">×</button>
+    </div>
+  </div>
+
+  <div class="status-strip" id="status-strip" role="status" aria-label="Competition and service status">
+    <div class="status-chip" id="registration-chip" data-state="loading">
+      <i class="status-dot"></i>
+      <div class="status-chip-body">
+        <span class="status-chip-label">COMPETITION</span>
+        <span class="status-chip-value" id="registration-value">Checking registration…</span>
+      </div>
+      <a class="status-chip-link" id="registration-link" target="_blank" rel="noreferrer" hidden>TX ↗</a>
+    </div>
+    <div class="status-chip" id="health-chip" data-state="loading">
+      <i class="status-dot"></i>
+      <div class="status-chip-body">
+        <span class="status-chip-label">SERVICES</span>
+        <span class="status-chip-value" id="health-value">Checking watchdog…</span>
+      </div>
+    </div>
+  </div>
+
+  <div class="ingest-monitor" id="ingest-monitor" role="status" aria-label="Market data ingest status">
+    <div class="ingest-left">
+      <div class="ingest-worker connecting" id="ingest-worker"><i></i><span>INGEST</span></div>
+      <div class="ingest-meta">
+        <span id="ingest-fp-stat">— fps</span>
+        <span id="ingest-sig-stat">— sigs</span>
+      </div>
+    </div>
+    <div class="ingest-pairs" id="ingest-pairs">
+      <div class="ingest-pair-badge connecting"><i class="pair-dot"></i><span class="pair-name">CONNECTING TO WORKER</span></div>
+    </div>
+  </div>
+
+  <main>
+    <section class="system-flow panel">
+      <div class="flow-heading">
+        <div>
+          <p class="eyebrow">AUTONOMOUS TRUST FLOW</p>
+          <h2>Signal to self-custody execution</h2>
+        </div>
+        <p>Data moves forward. Private keys do not.</p>
+      </div>
+      <div class="flow-track">
+        <article class="flow-node" data-step="1">
+          <i class="flow-icon market-icon"></i>
+          <span>01 / INPUT</span>
+          <strong>Market network</strong>
+          <small>Price action, CMC, TWAK risk, news and fingerprints</small>
+        </article>
+        <div class="flow-link"><i></i><b>normalized evidence</b></div>
+        <article class="flow-node agent-node" data-step="2">
+          <i class="flow-icon agent-icon"></i>
+          <span>02 / AGENT</span>
+          <strong>TwakAI brain</strong>
+          <small>Routes, scores, abstains and creates a decision passport</small>
+        </article>
+        <div class="flow-link"><i></i><b>bounded request</b></div>
+        <article class="flow-node" data-step="3">
+          <i class="flow-icon intel-icon"></i>
+          <span>03 / INTELLIGENCE</span>
+          <strong>x402 data</strong>
+          <small>Optional paid evidence, limited by the agent salary</small>
+        </article>
+        <div class="flow-link"><i></i><b>approve / veto</b></div>
+        <article class="flow-node risk-node" data-step="4">
+          <i class="flow-icon risk-icon"></i>
+          <span>04 / GATE</span>
+          <strong>Risk officer</strong>
+          <small>Allowlist, freshness, slippage, drawdown and kill switch</small>
+        </article>
+        <div class="flow-link private-link"><i></i><b>approved intent only</b></div>
+        <article class="flow-node wallet-node" data-step="5">
+          <div class="vault-rings"><i></i><i></i><i></i></div>
+          <span>05 / PRIVATE VAULT</span>
+          <strong>TWAK local wallet</strong>
+          <small>Key stays in the local keystore. The agent receives only a signature or rejection.</small>
+          <em>PRIVATE KEY NEVER LEAVES DEVICE</em>
+        </article>
+        <div class="flow-link"><i></i><b>signed transaction</b></div>
+        <article class="flow-node chain-node" data-step="6">
+          <i class="flow-icon chain-icon"></i>
+          <span>06 / SETTLEMENT</span>
+          <strong>BNB Smart Chain</strong>
+          <small>Broadcast, receipt verification and immutable proof</small>
+        </article>
+      </div>
+      <div class="custody-boundary">
+        <span>UNTRUSTED / READ-ONLY ZONE</span>
+        <i></i>
+        <strong>SELF-CUSTODY BOUNDARY</strong>
+        <i></i>
+        <span>TWAK SIGNING ZONE</span>
+      </div>
+    </section>
+
+    <section class="neural-split">
+      <div class="neural-hero control-neural neural-graph-col">
+        <div class="neural-hud">
+          <p class="eyebrow">NEURAL TRADE INTELLIGENCE</p>
+          <h2 id="neural-title">Decision graph · loading pairs</h2>
+        </div>
+        <div class="neural-hud-right">
+          <p class="eyebrow" style="margin:0 0 4px">LIVE NETWORK</p>
+          <div id="neural-summary" style="font:7px/1.8 ui-monospace,monospace;color:var(--muted)">
+            Waiting for worker activity
+          </div>
+        </div>
+        <canvas id="neural-net"></canvas>
+        <p class="neural-hint">Click any pair node for its fingerprint report</p>
+        <div class="neural-legend" style="display:flex;flex-wrap:wrap;gap:10px;font:8px/1.6 ui-monospace,monospace;color:var(--muted);margin-top:2px">
+          <span><span style="color:#69ffad">●</span> hot</span>
+          <span><span style="color:#50e6ff">●</span> tradeable</span>
+          <span><span style="color:#ff40c8">●</span> dead (no data)</span>
+          <span><span style="color:#a855f7">●</span> no address (not traded)</span>
+        </div>
+      </div>
+
+      <section class="panel live-loop neural-activity-col">
+        <div class="panel-heading">
+          <div>
+            <p class="eyebrow">NETWORK ACTIVITY</p>
+            <h2 id="loop-headline">Waiting for network activity</h2>
+          </div>
+          <span class="tag" id="loop-status">PREVIEW ONLY</span>
+        </div>
+        <div class="loop-console">
+          <div class="loop-passport">
+            <span>Most recent activity</span>
+            <strong id="loop-decision-id">--</strong>
+            <small id="loop-mode">Ingestion -> fingerprint -> router -> risk -> execution gate</small>
+            <pre id="loop-decision">No network activity yet.</pre>
+          </div>
+          <div class="loop-stages" id="loop-stages"></div>
+        </div>
+        <div class="loop-highlights" id="loop-highlights"></div>
+      </section>
+    </section>
+
+    <!-- In-page coin / token detail modal -->
+    <div class="modal-overlay" id="coin-modal" role="dialog" aria-modal="true">
+      <div class="modal-box">
+        <button class="modal-close" id="coin-modal-close">✕ CLOSE</button>
+        <p class="eyebrow" style="margin:0">DECISION GRAPH · COIN DETAIL</p>
+        <h2 id="coin-modal-title" style="margin:4px 0 4px;font-size:18px">—</h2>
+        <p id="coin-modal-subtitle" style="font:8px ui-monospace,monospace;color:var(--muted);margin:0 0 18px">Loading…</p>
+        <div id="coin-modal-content"></div>
+      </div>
+    </div>
+
+    <section class="hero-grid">
+      <article class="panel autonomy-panel">
+        <div class="panel-heading">
+          <div>
+            <p class="eyebrow">AUTONOMY DIAL</p>
+            <h2 id="autonomy-title">Observe</h2>
+          </div>
+        </div>
+        <div class="dial-console">
+          <div class="rotary-dial" id="rotary-dial">
+            <div class="dial-segments">
+              <button class="dial-zone zone-observe" data-level="observe" aria-label="Observe mode">
+                <span>OBSERVE</span>
+              </button>
+              <button class="dial-zone zone-pay" data-level="pay" aria-label="Pay mode">
+                <span>PAY</span>
+              </button>
+              <button class="dial-zone zone-arm" data-level="arm" aria-label="Arm mode">
+                <span>ARM</span>
+              </button>
+              <button class="dial-zone zone-execute" data-level="execute" aria-label="Execute mode">
+                <span>EXECUTE</span>
+              </button>
+            </div>
+            <div class="dial-ticks"></div>
+            <div class="dial-pointer" id="dial-pointer"><i></i></div>
+            <div class="dial-hub">
+              <span id="dial-core">0</span>
+              <small>AUTONOMY</small>
+            </div>
+          </div>
+          <div class="mode-controls">
+            <div class="mode-readout">
+              <span>ACTIVE PROFILE</span>
+              <strong id="mode-profile">Read-only intelligence</strong>
+              <p id="mode-description">The agent watches markets, builds fingerprints and records abstentions.</p>
+            </div>
+            <div class="permission-grid" id="permission-grid">
+              <div data-permission="monitor"><i></i><span>Monitor markets</span><b>ON</b></div>
+              <div data-permission="x402"><i></i><span>Buy x402 data</span><b>OFF</b></div>
+              <div data-permission="arm"><i></i><span>Arm automation</span><b>OFF</b></div>
+              <div data-permission="sign"><i></i><span>Sign transaction</span><b>OFF</b></div>
+            </div>
+            <div class="mode-action" id="mode-action">
+              <span>AVAILABLE CONTROL</span>
+              <button class="primary" id="mode-action-button">Refresh intelligence</button>
+            </div>
+          </div>
+        </div>
+        <p class="guardrail" id="guardrail-copy">Live execution is physically gated.</p>
+      </article>
+
+      <article class="panel salary-panel">
+        <div class="salary-heading">
+          <p class="eyebrow">AGENT SALARY</p>
+          <span class="profit-drive">OBJECTIVE / MAX NET PROFIT</span>
+        </div>
+        <div class="salary-value"><span>$</span><strong id="daily-salary">0.00</strong><em>/ day</em></div>
+        <div class="budget-row">
+          <div><span>x402 intelligence</span><strong id="x402-budget">$0.00</strong></div>
+          <div class="meter"><i id="x402-meter"></i></div>
+        </div>
+        <div class="budget-row">
+          <div><span>Execution allowance</span><strong id="execution-budget">$0.00</strong></div>
+          <div class="meter amber"><i id="execution-meter"></i></div>
+        </div>
+        <p class="salary-rule">The agent is paid to trade profitably. It seeks the highest net return it can achieve without violating the reserve floor, daily trade mandate, or risk controls.</p>
+      </article>
+    </section>
+
+    <section class="metric-grid">
+      <article><span>Wallet</span><strong id="wallet">--</strong><small>TWAK local keystore</small></article>
+      <article><span>Route evaluations</span><strong id="route-count">0</strong><small id="route-detail">No snapshot</small></article>
+      <article><span>Trade intents</span><strong id="intent-count">0</strong><small>Approved execution candidates</small></article>
+      <article><span>Heartbeat</span><strong id="heartbeat-status">UNSIGNED</strong><small id="heartbeat-age">No proof yet</small></article>
+    </section>
+
+    <section class="content-grid">
+      <article class="panel passport">
+        <div class="panel-heading">
+          <div><p class="eyebrow">DECISION PASSPORT</p><h2>Latest intent trace</h2></div>
+          <span class="tag">IMMUTABLE STORY</span>
+        </div>
+        <div id="passport-empty" class="empty-state">
+          <div class="radar"></div>
+          <h3>Standing by</h3>
+          <p>No eligible intent exists. Abstention is recorded as a valid autonomous decision.</p>
+        </div>
+        <div id="passport-data" class="passport-data hidden"></div>
+      </article>
+
+      <article class="panel heartbeat">
+        <div class="panel-heading">
+          <div><p class="eyebrow">SELF-CUSTODY PROOF</p><h2>Signed heartbeat</h2></div>
+          <button class="primary" id="sign-heartbeat">Sign now</button>
+        </div>
+        <div class="proof-card">
+          <div><span>Signer</span><code id="proof-signer">--</code></div>
+          <div><span>Proof ID</span><code id="proof-id">--</code></div>
+          <div><span>Signature</span><code id="proof-signature">No signature</code></div>
+        </div>
+        <p class="proof-note">TWAK signs the exact autonomy, budget, route freshness, and kill-switch state. No transaction is broadcast.</p>
+      </article>
+    </section>
+
+        <section class="panel event-stream">
+      <div class="panel-heading">
+        <div><p class="eyebrow">BLACK BOX RECORDER</p><h2>Control-plane ledger</h2></div>
+        <button class="danger" id="emergency-stop">Emergency stop</button>
+      </div>
+      <div id="ledger" class="ledger"></div>
+    </section>
+    <section class="panel intel-market">
+      <div class="panel-heading">
+        <div>
+          <p class="eyebrow">PAID DATA PREVIEW / X402</p>
+          <h2>Check the price of premium intelligence</h2>
+        </div>
+        <span class="tag">READ ONLY</span>
+      </div>
+      <p class="section-explainer">
+        Some market-data APIs charge a tiny crypto payment when requested. TWAK
+        asks what the data costs, which token and chain it accepts, and whether
+        that price fits the agent's research salary. This preview spends nothing.
+      </p>
+      <div class="quote-console">
+        <input id="x402-url" type="url" placeholder="https://paid-intelligence.example/signal">
+        <button class="primary" id="quote-x402">Preview data price</button>
+      </div>
+      <pre id="x402-result">Paste an x402-enabled HTTPS endpoint. TWAK will inspect its price and supported payment routes without signing or paying.</pre>
+    </section>
+  </main>
+  <footer class="site-footer">
+    <span>BUILT FOR AUTONOMOUS ONCHAIN COMPETITION</span>
+    <nav><a href="https://dorahacks.io/" target="_blank" rel="noreferrer">DoraHacks</a><a href="https://coinmarketcap.com/" target="_blank" rel="noreferrer">CoinMarketCap</a><a href="https://trustwallet.com/" target="_blank" rel="noreferrer">Trust Wallet</a><a href="https://www.bnbchain.org/" target="_blank" rel="noreferrer">BNB Chain</a><a href="https://www.freqtrade.io/" target="_blank" rel="noreferrer">Freqtrade</a></nav>
+  </footer>
+
+  <div id="toast" class="toast"></div>
+  <script src="/kill-switch.js"></script>
+  <script src="/neural_net.js"></script>
+  <script src="/app.js"></script>
+</body>
+</html>

@@ -1,0 +1,100 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>TwakAI - Trading Skills</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <canvas id="chain-field" aria-hidden="true"></canvas>
+  <div class="noise"></div><div class="scanline"></div>
+  <header class="compact-header">
+    <div class="brand-block">
+      <p class="eyebrow">MODULAR AUTONOMOUS CAPABILITIES</p>
+      <h1><span>TwakAI</span> - Skills</h1>
+      <p class="sponsor-subtitle">Powered by <a href="https://coinmarketcap.com/" target="_blank" rel="noreferrer">CMC</a> + <a href="https://trustwallet.com/" target="_blank" rel="noreferrer">Trust Wallet</a> + <a href="https://github.com/bnb-chain/bnbagent-sdk" target="_blank" rel="noreferrer">BNB AI Agent SDK</a></p>
+    </div>
+    <div class="status-pill online"><span></span> SKILL BUS ONLINE</div>
+  </header>
+  <nav class="app-nav">
+    <a href="/">CONTROL DECK</a>
+    <a class="active" href="/skills.html">TRADING SKILLS</a>
+    <a href="/lab.html">STRATEGY LAB</a>
+    <a href="/paper_stacks.html">PAPER STACKS</a>
+    <a href="/live_stacks.html">LIVE STACKS</a>
+    <a href="/agent.html">CODEX AGENT</a>
+    <a class="nav-vault-link" href="/wallet.html">
+      <svg class="nav-vault-svg" viewBox="0 0 20 20" fill="none" aria-hidden="true"><circle cx="10" cy="10" r="7.5" stroke="currentColor" stroke-width="1.2"/><ellipse cx="10" cy="10" rx="7.5" ry="3.2" stroke="currentColor" stroke-width="0.9" stroke-dasharray="4 3" class="vault-eq"/><line x1="10" y1="2.5" x2="10" y2="17.5" stroke="currentColor" stroke-width="0.9"/><circle cx="10" cy="10" r="2" fill="currentColor"/></svg>VAULT
+    </a>
+  </nav>
+  <main>
+    <section class="panel page-command">
+      <div>
+        <p class="eyebrow">CAPABILITY REGISTRY</p>
+        <h2>Composable trading skill deck</h2>
+        <p class="section-explainer">Disabling a skill removes it from the agent's available capability set. Strategy policy and risk controls still apply independently.</p>
+      </div>
+      <div class="command-actions">
+        <button class="primary" id="open-import-skill">Import HTTPS manifest</button>
+        <button class="primary" id="open-add-skill">Add trading skill</button>
+      </div>
+    </section>
+    <section class="skill-summary">
+      <article><span>Registered</span><strong id="skill-total">0</strong></article>
+      <article><span>Active</span><strong id="skill-active">0</strong></article>
+      <article><span>Strategies</span><strong id="strategy-total">0</strong></article>
+      <article><span>Capability state</span><strong id="skill-health">LOADING</strong></article>
+    </section>
+    <section class="panel skill-flow-panel">
+      <div class="panel-heading flow-editor-heading">
+        <div>
+          <p class="eyebrow">ROUTER BRAIN WORKFLOW</p>
+          <h2>Drag skills through the trade flow</h2>
+          <p class="section-explainer">Manual mode lets you rank and move skills between workflow areas. Auto mode rebuilds the ranking per pair from price-action fingerprints, router profiles, historical findings, and new paper-memory discoveries.</p>
+        </div>
+        <div class="flow-mode-console">
+          <label>Pair<select id="skill-flow-pair"></select></label>
+          <div class="flow-mode-buttons" role="group" aria-label="Skill flow mode">
+            <button id="skill-flow-auto" class="primary" type="button" data-flow-mode="auto">Auto</button>
+            <button id="skill-flow-manual" class="primary" type="button" data-flow-mode="manual">Manual</button>
+          </div>
+        </div>
+      </div>
+      <div class="report-metrics flow-metrics" id="skill-flow-metrics"></div>
+      <div class="flow-radar-strip" aria-hidden="true"><i></i><b></b><i></i><b></b><i></i></div>
+      <div class="skill-flow-board" id="skill-flow-board"></div>
+    </section>
+    <section class="skill-grid" id="skill-grid"></section>
+  </main>
+  <footer class="site-footer"><span>MODULAR AGENT CAPABILITIES FOR DORAHACKS</span><nav><a href="https://dorahacks.io/" target="_blank" rel="noreferrer">DoraHacks</a><a href="https://coinmarketcap.com/" target="_blank" rel="noreferrer">CoinMarketCap</a><a href="https://trustwallet.com/" target="_blank" rel="noreferrer">Trust Wallet</a><a href="https://www.bnbchain.org/" target="_blank" rel="noreferrer">BNB Chain</a><a href="https://www.freqtrade.io/" target="_blank" rel="noreferrer">Freqtrade</a></nav></footer>
+  <dialog id="skill-dialog" class="cyber-dialog">
+    <form method="dialog" id="skill-form">
+      <div class="panel-heading"><div><p class="eyebrow">NEW CAPABILITY</p><h2>Add trading skill</h2></div><button value="cancel" class="dialog-close">X</button></div>
+      <label>Name<input name="name" required maxlength="60" placeholder="Liquidity Sweep Hunter"></label>
+      <label>Description<textarea name="description" required maxlength="240" placeholder="Describe exactly what this skill contributes."></textarea></label>
+      <label>Backed by strategy<select name="strategy" id="skill-strategy"></select></label>
+      <label>Category<input name="category" maxlength="30" placeholder="breakout"></label>
+      <p class="dialog-note">Adding a skill registers an existing reviewed strategy as an agent capability. It does not accept arbitrary executable code.</p>
+      <button class="primary" value="default">Register skill</button>
+    </form>
+  </dialog>
+  <dialog id="import-skill-dialog" class="cyber-dialog">
+    <form method="dialog" id="import-skill-form">
+      <div class="panel-heading"><div><p class="eyebrow">REMOTE CAPABILITY</p><h2>Import skill manifest</h2></div><button value="cancel" class="dialog-close">X</button></div>
+      <label>Public HTTPS URL<input name="url" required type="url" placeholder="https://example.org/twak-skill.json"></label>
+      <p class="dialog-note">Only a small JSON manifest is retrieved. Private networks, redirects, executable code, and unknown fields are rejected.</p>
+      <button class="primary" value="default">Retrieve skill</button>
+    </form>
+  </dialog>
+  <dialog id="skill-detail-dialog" class="cyber-dialog skill-detail-dialog">
+    <div class="skill-detail-shell">
+      <div class="panel-heading"><div><p class="eyebrow">CAPABILITY INSPECTOR</p><h2 id="detail-name">Skill</h2></div><button id="close-skill-detail" class="dialog-close">X</button></div>
+      <div id="skill-detail-content"></div>
+    </div>
+  </dialog>
+  <div id="toast" class="toast"></div>
+  <script src="/kill-switch.js"></script>
+  <script src="/lab.js"></script>
+</body>
+</html>

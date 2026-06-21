@@ -1,0 +1,343 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>TwakAI - Live Stacks</title>
+  <link rel="stylesheet" href="/styles.css">
+</head>
+<body>
+  <canvas id="chain-field" aria-hidden="true"></canvas>
+  <div class="noise"></div><div class="scanline"></div>
+  <header class="compact-header">
+    <div class="brand-block">
+      <p class="eyebrow">TWAK EXECUTION PREVIEW</p>
+      <h1><span>TwakAI</span> - Live Stacks</h1>
+      <p class="sponsor-subtitle">Powered by <a href="https://coinmarketcap.com/" target="_blank" rel="noreferrer">CMC</a> + <a href="https://trustwallet.com/" target="_blank" rel="noreferrer">Trust Wallet</a> + <a href="https://github.com/bnb-chain/bnbagent-sdk" target="_blank" rel="noreferrer">BNB AI Agent SDK</a></p>
+    </div>
+    <div class="status-pill" id="live-status-pill"><span></span> CHECKING</div>
+  </header>
+  <nav class="app-nav">
+    <a href="/">CONTROL DECK</a>
+    <a href="/skills.html">TRADING SKILLS</a>
+    <a href="/lab.html">STRATEGY LAB</a>
+    <a href="/paper_stacks.html">PAPER STACKS</a>
+    <a class="active" href="/live_stacks.html">LIVE STACKS</a>
+    <a href="/agent.html">CODEX AGENT</a>
+    <a class="nav-vault-link" href="/wallet.html">
+      <svg class="nav-vault-svg" viewBox="0 0 20 20" fill="none" aria-hidden="true"><circle cx="10" cy="10" r="7.5" stroke="currentColor" stroke-width="1.2"/><ellipse cx="10" cy="10" rx="7.5" ry="3.2" stroke="currentColor" stroke-width="0.9" stroke-dasharray="4 3" class="vault-eq"/><line x1="10" y1="2.5" x2="10" y2="17.5" stroke="currentColor" stroke-width="0.9"/><circle cx="10" cy="10" r="2" fill="currentColor"/></svg>VAULT
+    </a>
+  </nav>
+  <main>
+
+    <!-- Kill switch + authorization banner -->
+    <section class="panel" id="gate-banner" style="border:2px solid var(--line);margin-bottom:18px">
+      <div class="panel-heading">
+        <div><p class="eyebrow">LIVE EXECUTION GATE</p><h2>Authorization state</h2></div>
+        <div id="gate-badge" style="font:750 9px ui-monospace,monospace;padding:8px 16px;border:1px solid var(--line)">CHECKING…</div>
+      </div>
+      <div class="report-metrics" id="gate-metrics">
+        <article><span>Emergency stop</span><strong id="g-estop">—</strong></article>
+        <article><span>Live authorized</span><strong id="g-auth">—</strong></article>
+        <article><span>Autonomy level</span><strong id="g-level">—</strong></article>
+        <article><span>Wallet address</span><strong id="g-addr" style="font-size:9px;word-break:break-all">—</strong></article>
+        <article><span>Reserve OK</span><strong id="g-reserve">—</strong></article>
+        <article><span>Daily trades</span><strong id="g-daily">—</strong></article>
+        <article><span>Chain</span><strong id="g-chain">—</strong></article>
+        <article><span>Execution provider</span><strong id="g-exec">—</strong></article>
+      </div>
+      <p style="color:var(--muted);font:8px/1.6 ui-monospace,monospace;margin-top:14px">
+        Live stacks produce <strong>preview-only</strong> route candidates. Signing and broadcast require
+        <code>live_execution_authorized=true</code> in the control state, emergency stop disabled, and
+        autonomy level <code>execute</code>. TWAK is the sole signer — no other component may broadcast.
+      </p>
+      <div style="display:flex;gap:10px;align-items:center;flex-wrap:wrap;margin-top:12px">
+        <button id="live-auth-btn" class="primary" type="button">Authorize live execution</button>
+        <button id="live-revoke-btn" type="button">Revoke live authorization</button>
+        <span id="live-auth-result" class="tag" style="color:var(--muted)">WAITING FOR OPERATOR</span>
+      </div>
+      <div style="display:flex;gap:18px;align-items:flex-end;flex-wrap:wrap;margin-top:10px;padding-top:12px;border-top:1px solid var(--line)">
+        <p class="eyebrow" style="flex:1 1 100%;margin:0 0 2px;color:rgba(255,82,99,.62);letter-spacing:.16em">CAPITAL DEFENSE · RISK OVERRIDES PROFIT · drag / scroll / arrow-keys</p>
+        <div class="risk-knobs" id="risk-knobs">
+          <input data-risk="max_risk_per_trade_pct"        data-klabel="Risk/trade"   data-unit="%"   type="range" min="0.05" max="5"    step="0.05">
+          <input data-risk="max_daily_loss_pct"            data-klabel="Daily loss"   data-unit="%"   type="range" min="0.25" max="15"   step="0.25">
+          <input data-risk="operational_drawdown_stop_pct" data-klabel="DD stop"      data-unit="%"   type="range" min="1"    max="15"   step="0.25">
+          <div class="knob-field knob-locked" title="Immutable project ceiling — cannot be raised by the agent or API">
+            <label>Abs ceiling</label>
+            <div class="knob knob-immutable"><div class="knob-hub"><span class="knob-val">15</span><small class="knob-unit">%</small></div></div>
+          </div>
+          <input data-risk="max_total_exposure_pct"        data-klabel="Max exposure" data-unit="%"   type="range" min="1"    max="100"  step="1">
+          <input data-risk="max_open_positions"            data-klabel="Max open"     data-unit=""    type="range" min="1"    max="20"   step="1">
+          <input data-risk="max_strategy_stop_loss_pct"    data-klabel="Stop cap"     data-unit="%"   type="range" min="0.1"  max="15"   step="0.1">
+          <input data-risk="max_slippage_bps"              data-klabel="Slippage"     data-unit="bps" type="range" min="1"    max="500"  step="1">
+          <input data-risk="minimum_confidence"            data-klabel="Min conf"     data-unit=""    type="range" min="0.5"  max="0.99" step="0.01">
+          <input data-risk="loss_cooldown_minutes"         data-klabel="Cooldown"     data-unit="min" type="range" min="0"    max="1440" step="5">
+        </div>
+        <button class="primary" id="save-risk" type="button" style="align-self:flex-end">Commit</button>
+        <span id="risk-save-status" style="font:8px ui-monospace,monospace;color:var(--muted);align-self:flex-end">SAVED POLICY ACTIVE</span>
+      </div>
+
+      <!-- Tasteful backend visibility: signal pipeline stage + timing + data flow -->
+      <div class="pipeline-strip" id="live-pipeline-strip">
+        <div class="pl-flow">
+          <div class="pl-stage hot"><b>INGEST</b><small id="pl-ingest">—</small></div>
+          <span class="pl-arrow pulse">→</span>
+          <div class="pl-stage"><b>FINGERPRINT</b><small id="pl-fp">—</small></div>
+          <span class="pl-arrow pulse">→</span>
+          <div class="pl-stage"><b>ROUTER</b><small id="pl-router">—</small></div>
+          <span class="pl-arrow pulse">→</span>
+          <div class="pl-stage"><b>GATE</b><small id="pl-gate">—</small></div>
+          <span class="pl-arrow pulse">→</span>
+          <div class="pl-stage"><b>OUTCOME</b><small id="pl-outcome">—</small></div>
+        </div>
+        <div class="pl-meta">
+          <span class="pl-chip live" id="pl-dispatched"><i></i>dispatched <b>—</b></span>
+          <span class="pl-chip" id="pl-dataage"><i></i>data age <b>—</b></span>
+          <span class="pl-chip" id="pl-mode"><i></i>last route <b>—</b></span>
+        </div>
+      </div>
+    </section>
+
+    <!-- Portfolio + TWAK wallet -->
+    <section class="panel">
+      <div class="panel-heading">
+        <div><p class="eyebrow">LIVE PORTFOLIO</p><h2>Wallet and qualification status</h2></div>
+        <button class="primary" id="snap-btn" type="button">Take snapshot</button>
+      </div>
+      <div class="report-metrics" id="portfolio-metrics">
+        <article><span>Wallet value (USD)</span><strong id="p-value">—</strong></article>
+        <article><span>Reserve floor</span><strong>$1.00</strong></article>
+        <article><span>Reserve OK</span><strong id="p-reserve">—</strong></article>
+        <article><span>Daily trade count</span><strong id="p-trades">—</strong></article>
+        <article><span>Daily target</span><strong id="p-target">—</strong></article>
+        <article><span>Realized PnL today</span><strong id="p-pnl">—</strong></article>
+        <article><span>Drawdown from peak</span><strong id="p-dd">—</strong></article>
+        <article><span>Peak value</span><strong id="p-peak">—</strong></article>
+      </div>
+    </section>
+
+    <!-- Live positions ticker -->
+    <section class="panel" id="live-positions-panel">
+      <div class="panel-heading">
+        <div><p class="eyebrow">LIVE POSITIONS</p><h2>Open positions · mark-to-market PnL</h2></div>
+        <span class="tag" id="live-ticker-updated" style="color:var(--muted)">LOADING…</span>
+      </div>
+      <div id="live-positions-ticker" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:9px;margin-top:14px;min-height:50px">
+        <div style="color:var(--muted);font:9px ui-monospace,monospace">Loading…</div>
+      </div>
+
+      <!-- Position history: open · closed · errored · all -->
+      <div class="pos-tabs" id="live-pos-tabs" style="margin-top:18px">
+        <button class="pos-tab active" data-postab="open">OPEN<span class="pt-count" id="live-tab-open">—</span></button>
+        <button class="pos-tab" data-postab="closed">CLOSED<span class="pt-count" id="live-tab-closed">—</span></button>
+        <button class="pos-tab" data-postab="errored">ERRORED<span class="pt-count" id="live-tab-errored">—</span></button>
+        <button class="pos-tab" data-postab="all">ALL<span class="pt-count" id="live-tab-all">—</span></button>
+      </div>
+      <div class="data-table wide-table">
+        <table>
+          <thead><tr>
+            <th>Status</th><th>Pair</th><th>Side</th><th>Entry</th><th>Exit/Mark</th><th>R</th><th>PnL</th><th>Exit reason</th><th>Closed</th>
+          </tr></thead>
+          <tbody id="live-pos-rows"><tr><td colspan="9" style="text-align:center;color:var(--muted)">Loading…</td></tr></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- TWAK wallet detail removed-->
+
+    <!-- Token Intelligence Grid -->
+    <section class="panel" id="workers-panel">
+      <div class="panel-heading">
+        <div><p class="eyebrow">TOKEN INTELLIGENCE ENGINE</p><h2>Live momentum · Watchlist</h2></div>
+        <span class="tag" id="workers-status-tag" style="color:var(--muted)">LOADING…</span>
+      </div>
+      <div id="worker-score-grid" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(185px,1fr));gap:8px;margin-top:14px;min-height:60px">
+        <div style="color:var(--muted);font:9px ui-monospace,monospace;grid-column:1/-1">Loading worker scores…</div>
+      </div>
+    </section>
+
+    <!-- Router intelligence detail — full signal → router → routing → outcome trace -->
+    <section class="panel">
+      <div class="panel-heading">
+        <div><p class="eyebrow">SIGNAL → ROUTER → ROUTING → OUTCOME</p><h2>Per-signal decision trace · record envelope</h2></div>
+        <span class="tag" style="color:var(--muted)">LIVE PIPELINE</span>
+      </div>
+      <p style="color:var(--muted);font:8px/1.6 ui-monospace,monospace;margin:6px 0 12px">
+        <strong style="color:var(--cyan)">SIGNAL</strong> (source · event · confidence_kind · zone · coin health)
+        → <strong style="color:var(--green)">ROUTER</strong> (AI or rule decision · ZSS · conviction)
+        → <strong style="color:var(--amber)">ROUTING</strong> (route action · strategy)
+        → <strong style="color:var(--ink)">OUTCOME</strong> (live execution result).
+      </p>
+      <div class="report-metrics" id="live-router-stats" style="margin-bottom:14px">
+        <article><span>Total</span><strong>—</strong></article>
+        <article><span>Live entered</span><strong>—</strong></article>
+        <article><span>Skipped</span><strong>—</strong></article>
+        <article><span>Avg ZSS</span><strong>—</strong></article>
+      </div>
+      <p style="color:rgba(113,148,131,.7);font:8px ui-monospace,monospace;margin:0 0 8px">▸ Click any row to expand the full decision trace — every gate, why it did (or didn’t) trade.</p>
+      <div class="data-table wide-table">
+        <table class="grouped-table">
+          <thead>
+            <tr class="grp-head">
+              <th></th>
+              <th class="grp-sig" colspan="4">SIGNAL</th>
+              <th class="grp-router" colspan="2">ROUTER</th>
+              <th class="grp-gate" colspan="3">CONTEXT</th>
+              <th class="grp-router" colspan="1">DECISION</th>
+              <th class="grp-out" colspan="1">OUTCOME</th>
+            </tr>
+            <tr>
+              <th></th>
+              <th>Time · Pair</th><th>Signal</th><th>Src</th><th>Health</th>
+              <th>Dir · Conf</th><th>ZSS</th>
+              <th>Price</th><th>Vol</th><th>Zone</th>
+              <th>Decision</th>
+              <th>#LIVE</th>
+            </tr>
+          </thead>
+          <tbody id="live-router-rows"><tr><td colspan="12" style="text-align:center;color:var(--muted)">Loading…</td></tr></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- Intelligence pipeline roadmap (placeholders for upcoming signal-quality features) -->
+    <section class="panel">
+      <div class="panel-heading">
+        <div><p class="eyebrow">INTELLIGENCE PIPELINE</p><h2>Signal-quality features · status</h2></div>
+        <span class="tag" style="color:var(--muted)">LIVE → PENDING → PLANNED</span>
+      </div>
+      <p style="color:var(--muted);font:8px/1.6 ui-monospace,monospace;margin:6px 0 12px">What shapes every decision today, and what's queued. Placeholders below are wired for upcoming layers.</p>
+      <div class="roadmap-grid" id="roadmap-grid">
+        <div class="rm-card live"><b>Composite-score gate</b><span>Statistical edge quality gate</span><i>LIVE</i></div>
+        <div class="rm-card live"><b>Regime-conditioned fingerprints</b><span>Edge split by trend / range / volatile</span><i>LIVE</i></div>
+        <div class="rm-card live"><b>Price-action discretion</b><span>Claude judges live structure, not just indicators</span><i>LIVE</i></div>
+        <div class="rm-card live"><b>Cointopography map</b><span>Liquidity zones · volume · dwell</span><i>LIVE</i></div>
+        <div class="rm-card live"><b>Confluence stacking</b><span>Zone + multiple fingerprints agree → one conviction</span><i>LIVE</i></div>
+        <div class="rm-card live"><b>Multi-fingerprint matching</b><span>Co-occurring setups scored together (live + historical)</span><i>LIVE</i></div>
+        <div class="rm-card live"><b>HTF confluence</b><span>1h / 4h trend agreement gating &amp; weighting</span><i>LIVE</i></div>
+        <div class="rm-card live"><b>Data-driven exits</b><span>TP / stop / time-stop from reaction distribution</span><i>LIVE</i></div>
+        <div class="rm-card live"><b>Liquidity-weighted zones</b><span>Volume × dwell × HTF-major boosts conviction</span><i>LIVE</i></div>
+        <div class="rm-card live"><b>Candlestick entries</b><span>Pattern setups at zones &amp; major swings</span><i>LIVE</i></div>
+        <div class="rm-card live"><b>Continuous-learning multiplier</b><span>Learns from realized outcomes (fluke-guarded)</span><i>LIVE</i></div>
+        <div class="rm-card planned"><b>Paparazzi (fundamentals)</b><span>News / sentiment / risk at trade time</span><i>PLANNED</i></div>
+      </div>
+    </section>
+
+    <!-- Live decision passports -->
+    <section class="panel">
+      <div class="panel-heading">
+        <div><p class="eyebrow">LIVE DECISION PASSPORTS</p><h2>Route audit trail</h2></div>
+      </div>
+      <div class="data-table wide-table">
+        <table>
+          <thead><tr>
+            <th>Decision ID</th><th>Pair</th><th>Route</th><th>Risk</th><th>TWAK</th><th>BSC</th><th>PnL</th><th>When</th>
+          </tr></thead>
+          <tbody id="live-passport-rows"><tr><td colspan="8" style="text-align:center;color:var(--muted)">No live passports yet</td></tr></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- Combined: per-pair ingestion health + edge intelligence -->
+    <section class="panel">
+      <div class="panel-heading">
+        <div><p class="eyebrow">DATA PIPELINE &amp; EDGE</p><h2>Per-pair data freshness · momentum · top fingerprint edge</h2></div>
+        <span class="tag" style="color:var(--muted)">INGEST + FINGERPRINT</span>
+      </div>
+      <div class="data-table wide-table">
+        <table class="grouped-table">
+          <thead>
+            <tr class="grp-head">
+              <th class="grp-sig" colspan="4">INGESTION</th>
+              <th class="grp-router" colspan="2">MOMENTUM</th>
+              <th class="grp-gate" colspan="3">TOP EDGE</th>
+              <th class="grp-out">ZONE</th>
+            </tr>
+            <tr>
+              <th>Pair</th><th>Data Age</th><th>Candles</th><th>Edge FPs</th>
+              <th>Score</th><th>Dir</th>
+              <th>Level · TF</th><th>Edge %</th><th>Samples</th>
+              <th>State</th>
+            </tr>
+          </thead>
+          <tbody id="ingest-rows"><tr><td colspan="10" style="text-align:center;color:var(--muted)">Loading…</td></tr></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- Attribution summary -->
+    <section class="panel">
+      <div class="panel-heading">
+        <div><p class="eyebrow">WIN RATE ATTRIBUTION</p><h2>Live trade signal quality</h2></div>
+      </div>
+      <div class="report-metrics" id="live-attr-totals"></div>
+    </section>
+    <!-- TWAK swap quote tool -->
+    <section class="panel">
+      <div class="panel-heading">
+        <div><p class="eyebrow">ROUTE PREVIEW</p><h2>TWAK swap quote</h2></div>
+      </div>
+      <form id="quote-form" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(200px,1fr));gap:12px;margin-top:16px">
+        <label style="font:750 8px ui-monospace,monospace;letter-spacing:.08em">Pair<br><input id="q-pair" value="BNB/USDT" style="width:100%"></label>
+        <label style="font:750 8px ui-monospace,monospace;letter-spacing:.08em">Side<br>
+          <select id="q-side" style="width:100%;background:#06140e;color:var(--green);border:1px solid var(--line);padding:8px">
+            <option value="buy">buy</option><option value="sell">sell</option>
+          </select>
+        </label>
+        <label style="font:750 8px ui-monospace,monospace;letter-spacing:.08em">Notional (USD)<br><input id="q-notional" type="number" value="50" min="1" style="width:100%"></label>
+        <label style="font:750 8px ui-monospace,monospace;letter-spacing:.08em">From token address<br><input id="q-from" placeholder="0x..." style="width:100%"></label>
+        <label style="font:750 8px ui-monospace,monospace;letter-spacing:.08em">To token address<br><input id="q-to" placeholder="0x..." style="width:100%"></label>
+        <label style="font:750 8px ui-monospace,monospace;letter-spacing:.08em">Decision ID<br><input id="q-decision" placeholder="optional — for preview" style="width:100%"></label>
+        <div style="display:flex;gap:10px;align-items:flex-end">
+          <button class="primary" type="submit">Get quote</button>
+          <button id="preview-btn" type="button">Preview (requires decision ID)</button>
+        </div>
+      </form>
+      <pre id="quote-result" style="color:var(--muted);font:9px/1.6 ui-monospace,monospace;overflow:auto;max-height:200px;background:rgba(0,0,0,.3);padding:14px;border:1px solid var(--line);margin-top:14px">—</pre>
+    </section>
+
+    <!-- BSC Receipt Verifier -->
+    <section class="panel">
+      <div class="panel-heading">
+        <div><p class="eyebrow">BSC SETTLEMENT PROOF</p><h2>Receipt verifier</h2></div>
+      </div>
+      <form id="verify-form" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(250px,1fr));gap:12px;margin-top:16px">
+        <label style="font:750 8px ui-monospace,monospace;letter-spacing:.08em">TX Hash<br><input id="v-hash" placeholder="0x..." style="width:100%"></label>
+        <label style="font:750 8px ui-monospace,monospace;letter-spacing:.08em">Expected sender<br><input id="v-sender" style="width:100%"></label>
+        <label style="font:750 8px ui-monospace,monospace;letter-spacing:.08em">Token contract (optional)<br><input id="v-token" placeholder="0x..." style="width:100%"></label>
+        <div style="align-self:flex-end"><button class="primary" type="submit">Verify receipt</button></div>
+      </form>
+      <pre id="verify-result" style="color:var(--muted);font:9px/1.6 ui-monospace,monospace;overflow:auto;max-height:250px;background:rgba(0,0,0,.3);padding:14px;border:1px solid var(--line);margin-top:14px">—</pre>
+    </section>
+
+
+    <!-- Settled trades -->
+    <section class="panel">
+      <div class="panel-heading">
+        <div><p class="eyebrow">SETTLEMENT LEDGER</p><h2>BSC-verified trades</h2></div>
+      </div>
+      <div class="data-table wide-table">
+        <table>
+          <thead><tr><th>TX Hash</th><th>Pair</th><th>Side</th><th>Notional</th><th>Realized PnL</th><th>Decision ID</th><th>Settled</th></tr></thead>
+          <tbody id="settled-rows"><tr><td colspan="7" style="text-align:center;color:var(--muted)">No settled trades</td></tr></tbody>
+        </table>
+      </div>
+    </section>
+
+  </main>
+
+  <!-- Cointopography map + fingerprint detail modal (same as paper stacks) -->
+  <div class="modal-overlay" id="fp-modal" role="dialog" aria-modal="true">
+    <div class="modal-box">
+      <button class="modal-close" id="fp-modal-close">✕ CLOSE</button>
+      <p class="eyebrow" style="margin:0 0 2px">COINTOPOGRAPHY MAP · FINGERPRINT REPORT</p>
+      <h2 id="fp-modal-title" style="margin:4px 0 4px;font-size:18px">—</h2>
+      <p id="fp-modal-subtitle" style="font:8px ui-monospace,monospace;color:var(--muted);margin:0 0 20px">Loading…</p>
+      <div id="fp-modal-content"></div>
+    </div>
+  </div>
+
+  <script src="/trace.js"></script>
+  <script src="/live_stacks.js"></script>
+</body>
+</html>

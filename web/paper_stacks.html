@@ -1,0 +1,564 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>TwakAI — Paper Stacks</title>
+  <link rel="stylesheet" href="/styles.css">
+  <style>
+    /* ── Neural net hero ──────────────────────────────────────────────── */
+    .neural-hero {
+      position: relative;
+      background: radial-gradient(ellipse at center, rgba(0,55,32,.32) 0%, transparent 72%);
+      border: 1px solid var(--line);
+      border-radius: 4px;
+      overflow: hidden;
+      margin-bottom: 16px;
+    }
+    #neural-net {
+      display: block;
+      width: 100%;
+      cursor: pointer;
+    }
+    .neural-hud {
+      position: absolute;
+      top: 14px;
+      left: 18px;
+      pointer-events: none;
+    }
+    .neural-hud .eyebrow { margin: 0 0 2px; }
+    .neural-hud h2 { margin: 0; font-size: 13px; }
+    .neural-hud-right {
+      position: absolute;
+      top: 14px;
+      right: 18px;
+      pointer-events: none;
+      text-align: right;
+    }
+    .neural-hint {
+      position: absolute;
+      bottom: 12px;
+      right: 18px;
+      font: 7px ui-monospace,monospace;
+      color: rgba(80,230,255,.4);
+      pointer-events: none;
+    }
+
+    /* ── Pair grid ────────────────────────────────────────────────────── */
+    .pair-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(168px, 1fr));
+      gap: 8px;
+    }
+    .pair-tile {
+      background: rgba(6,22,16,.72);
+      border: 1px solid rgba(80,230,255,.10);
+      border-left: 3px solid transparent;
+      border-radius: 4px;
+      padding: 10px 12px;
+      cursor: pointer;
+      transition: border-color .14s, background .14s, box-shadow .14s;
+      min-width: 0;
+    }
+    .pair-tile:hover {
+      background: rgba(0,40,22,.85);
+      box-shadow: 0 0 14px rgba(80,230,255,.14);
+    }
+    .pair-tile.dir-bullish  { border-left-color: #69ffad; }
+    .pair-tile.dir-bearish  { border-left-color: #ff5263; }
+    .pair-tile.dir-neutral  { border-left-color: rgba(80,230,255,.3); }
+    .pair-tile h4 {
+      margin: 0 0 5px;
+      font: 750 12px ui-monospace,monospace;
+      color: var(--ink);
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+    }
+    .pair-tile .score-bar-wrap {
+      height: 3px;
+      background: rgba(255,255,255,.06);
+      border-radius: 2px;
+      margin-bottom: 7px;
+    }
+    .pair-tile .score-bar-fill {
+      height: 100%;
+      border-radius: 2px;
+      transition: width .4s;
+    }
+    .pair-tile .meta-row {
+      display: flex;
+      justify-content: space-between;
+      font: 7px/1.6 ui-monospace,monospace;
+      color: var(--muted);
+      margin-bottom: 4px;
+    }
+    .pair-tile .touch-list {
+      list-style: none;
+      padding: 0;
+      margin: 6px 0 0;
+      border-top: 1px solid rgba(255,255,255,.04);
+      padding-top: 5px;
+    }
+    .pair-tile .touch-list li {
+      font: 7px/1.6 ui-monospace,monospace;
+      color: rgba(113,148,131,.65);
+      overflow: hidden;
+      text-overflow: ellipsis;
+      white-space: nowrap;
+    }
+    .pair-tile .touch-list li .t-time { color: rgba(80,230,255,.55); }
+    .pair-tile .fp-badge {
+      display: inline-block;
+      font: 600 6px ui-monospace,monospace;
+      color: var(--green);
+      border: 1px solid rgba(105,255,173,.3);
+      border-radius: 2px;
+      padding: 1px 4px;
+      line-height: 1;
+    }
+
+    /* ── Open position cards ──────────────────────────────────────────── */
+    .pos-card {
+      background: rgba(6,22,16,.72);
+      border-radius: 4px;
+      padding: 13px;
+    }
+    .pos-card .rr-bar-wrap {
+      height: 5px;
+      border-radius: 3px;
+      background: rgba(255,255,255,.06);
+      margin-top: 8px;
+      position: relative;
+      overflow: hidden;
+    }
+    .pos-card .rr-bar-stop {
+      position: absolute;
+      top: 0;
+      left: 0;
+      height: 100%;
+      background: #ff5263;
+      border-radius: 3px 0 0 3px;
+    }
+    .pos-card .rr-bar-tp {
+      position: absolute;
+      top: 0;
+      right: 0;
+      height: 100%;
+      background: #69ffad;
+      border-radius: 0 3px 3px 0;
+    }
+    .pos-card .rr-bar-mark {
+      position: absolute;
+      top: -1px;
+      width: 3px;
+      height: calc(100% + 2px);
+      background: #fff;
+      border-radius: 2px;
+      box-shadow: 0 0 5px rgba(255,255,255,.7);
+    }
+
+    /* ── Fingerprint modal ────────────────────────────────────────────── */
+    .modal-overlay {
+      display: none;
+      position: fixed;
+      inset: 0;
+      background: rgba(0,0,0,.78);
+      backdrop-filter: blur(7px);
+      z-index: 1000;
+      align-items: center;
+      justify-content: center;
+      padding: 16px;
+    }
+    .modal-overlay.open { display: flex; }
+    .modal-box {
+      background: #050c07;
+      border: 1px solid rgba(80,230,255,.25);
+      border-radius: 6px;
+      max-width: 960px;
+      width: 100%;
+      max-height: 88vh;
+      overflow-y: auto;
+      padding: 26px 28px;
+      position: relative;
+      box-shadow: 0 0 60px rgba(0,0,0,.7), 0 0 40px rgba(0,100,60,.2);
+    }
+    .modal-close {
+      position: absolute;
+      top: 18px;
+      right: 18px;
+      background: transparent;
+      border: 1px solid var(--line);
+      color: var(--muted);
+      font: 700 10px ui-monospace,monospace;
+      padding: 5px 12px;
+      cursor: pointer;
+      border-radius: 3px;
+      transition: color .12s, border-color .12s;
+    }
+    .modal-close:hover { color: var(--ink); border-color: var(--ink); }
+
+    /* ── Misc ─────────────────────────────────────────────────────────── */
+    .pulse-ring {
+      display: inline-block;
+      width: 7px; height: 7px;
+      border-radius: 50%;
+      animation: pulseRing 1.8s ease-in-out infinite;
+    }
+    @keyframes pulseRing {
+      0%, 100% { opacity: 1; box-shadow: 0 0 0 0 currentColor; }
+      50% { opacity: .6; box-shadow: 0 0 0 4px transparent; }
+    }
+    .countdown-strip {
+      display: flex;
+      gap: 12px;
+      align-items: center;
+      background: rgba(0,80,50,.2);
+      border: 1px solid rgba(80,230,255,.15);
+      border-radius: 4px;
+      padding: 8px 16px;
+      margin-bottom: 12px;
+      font: 750 9px ui-monospace,monospace;
+    }
+    .countdown-strip .cval {
+      font-size: 14px;
+      color: var(--cyan);
+    }
+  </style>
+</head>
+<body>
+  <canvas id="chain-field" aria-hidden="true"></canvas>
+  <div class="noise"></div><div class="scanline"></div>
+
+  <header class="compact-header">
+    <div class="brand-block">
+      <p class="eyebrow">SIMULATED STACK PERFORMANCE</p>
+      <h1><span>TwakAI</span> — Paper Stacks</h1>
+      <p class="sponsor-subtitle">Powered by <a href="https://coinmarketcap.com/" target="_blank" rel="noreferrer">CMC</a> + <a href="https://trustwallet.com/" target="_blank" rel="noreferrer">Trust Wallet</a> + <a href="https://github.com/bnb-chain/bnbagent-sdk" target="_blank" rel="noreferrer">BNB AI Agent SDK</a></p>
+    </div>
+    <div style="display:flex;gap:10px;align-items:center">
+      <div class="status-pill online">
+        <span class="pulse-ring" style="background:var(--green);color:var(--green)"></span>
+        PAPER MODE
+      </div>
+      <button class="primary" id="refresh-btn" type="button">↻ Refresh</button>
+    </div>
+  </header>
+
+  <nav class="app-nav">
+    <a href="/">CONTROL DECK</a>
+    <a href="/skills.html">TRADING SKILLS</a>
+    <a href="/lab.html">STRATEGY LAB</a>
+    <a class="active" href="/paper_stacks.html">PAPER STACKS</a>
+    <a href="/live_stacks.html">LIVE STACKS</a>
+    <a href="/agent.html">CODEX AGENT</a>
+    <a class="nav-vault-link" href="/wallet.html">
+      <svg class="nav-vault-svg" viewBox="0 0 20 20" fill="none" aria-hidden="true"><circle cx="10" cy="10" r="7.5" stroke="currentColor" stroke-width="1.2"/><ellipse cx="10" cy="10" rx="7.5" ry="3.2" stroke="currentColor" stroke-width="0.9" stroke-dasharray="4 3" class="vault-eq"/><line x1="10" y1="2.5" x2="10" y2="17.5" stroke="currentColor" stroke-width="0.9"/><circle cx="10" cy="10" r="2" fill="currentColor"/></svg>VAULT
+    </a>
+  </nav>
+
+  <main>
+
+    <!-- Competition countdown -->
+    <div class="countdown-strip" id="compete-strip">
+      <span style="color:var(--muted)">BNB HACK</span>
+      <span>Competition: <span class="cval" id="comp-days">—</span> days away</span>
+      <span>Deadline: <strong style="color:#ff9" id="comp-deadline">Jun 25, 2026</strong></span>
+      <span style="margin-left:auto;color:var(--muted)">Updated <span id="dash-updated">—</span></span>
+    </div>
+
+    <!-- Portfolio summary -->
+    <section class="panel" id="portfolio-summary-panel">
+      <div class="panel-heading">
+        <div><p class="eyebrow">PORTFOLIO SUMMARY</p><h2>Paper account — realized &amp; live performance</h2></div>
+        <span id="ingest-pill" style="font:700 9px ui-monospace,monospace;color:var(--muted)">—</span>
+      </div>
+      <div class="report-metrics" style="margin-top:14px">
+        <article><span>P&amp;L (realized)</span><strong id="m-pnl">—</strong></article>
+        <article><span>Unrealized</span><strong id="m-unrealized">—</strong></article>
+        <article><span>Open</span><strong id="m-open">—</strong></article>
+        <article><span>Win rate</span><strong id="m-winrate">—</strong></article>
+        <article><span>Profit factor</span><strong id="m-pf">—</strong></article>
+        <article><span>Trades</span><strong id="m-trades">—</strong></article>
+        <article><span>Edge</span><strong id="m-edge">—</strong></article>
+        <article><span>Signals</span><strong id="m-sigs">—</strong></article>
+      </div>
+    </section>
+
+    <!-- Paper positions PnL cards -->
+    <section class="panel" id="positions-ticker-panel">
+      <div class="panel-heading">
+        <div><p class="eyebrow">PAPER POSITIONS</p><h2>Open positions · mark-to-market PnL</h2></div>
+        <span id="ticker-updated" style="font:8px ui-monospace,monospace;color:var(--muted)">—</span>
+      </div>
+      <div id="positions-ticker" style="display:grid;grid-template-columns:repeat(auto-fill,minmax(230px,1fr));gap:9px;margin-top:14px;min-height:50px">
+        <div style="color:var(--muted);font:9px ui-monospace,monospace;grid-column:1/-1">No open positions</div>
+      </div>
+    </section>
+
+    <!-- Ingestion + pair tiles -->
+    <section class="panel">
+      <div class="panel-heading">
+        <div><p class="eyebrow">DATA PIPELINE · FINGERPRINT FEED</p><h2>Watchlist</h2></div>
+        <div style="display:flex;gap:8px;align-items:center">
+          <span id="ingest-status-tag" style="font:700 9px ui-monospace,monospace;color:var(--muted)">LOADING…</span>
+          <span id="pair-count-tag" style="font:8px ui-monospace,monospace;color:var(--muted)"></span>
+        </div>
+      </div>
+      <div class="pair-grid" id="pair-grid" style="margin-top:14px">
+        <div style="color:var(--muted);font:9px ui-monospace,monospace;grid-column:1/-1">Loading pairs…</div>
+      </div>
+    </section>
+
+    <!-- AI Router intelligence detail — per-signal decision trace -->
+    <section class="panel">
+      <div class="panel-heading">
+        <div><p class="eyebrow">SIGNAL → ROUTER → GATE → OUTCOME</p><h2>Per-signal decision trace · why each record did (or didn’t) trade</h2></div>
+        <span class="tag" style="color:var(--muted)">CLICK ROW TO EXPAND</span>
+      </div>
+      <div class="report-metrics" id="router-stats" style="margin-bottom:14px">
+        <article><span>Total signals</span><strong>—</strong></article>
+        <article><span>Entered</span><strong>—</strong></article>
+        <article><span>Skipped</span><strong>—</strong></article>
+        <article><span>Avg ZSS</span><strong>—</strong></article>
+      </div>
+      <!-- Backend visibility: pipeline stage + timing -->
+      <div class="pipeline-strip" id="paper-pipeline-strip">
+        <div class="pl-flow">
+          <div class="pl-stage hot"><b>INGEST</b><small id="ppl-ingest">—</small></div>
+          <span class="pl-arrow pulse">→</span>
+          <div class="pl-stage"><b>FINGERPRINT</b><small id="ppl-fp">—</small></div>
+          <span class="pl-arrow pulse">→</span>
+          <div class="pl-stage"><b>ROUTER</b><small id="ppl-router">—</small></div>
+          <span class="pl-arrow pulse">→</span>
+          <div class="pl-stage"><b>GATE</b><small id="ppl-gate">—</small></div>
+          <span class="pl-arrow pulse">→</span>
+          <div class="pl-stage"><b>OUTCOME</b><small id="ppl-outcome">—</small></div>
+        </div>
+        <div class="pl-meta">
+          <span class="pl-chip live" id="ppl-dispatched"><i></i>dispatched <b>—</b></span>
+          <span class="pl-chip" id="ppl-dataage"><i></i>data age <b>—</b></span>
+          <span class="pl-chip" id="ppl-mode"><i></i>last route <b>—</b></span>
+        </div>
+      </div>
+      <div class="data-table wide-table" style="margin-top:12px">
+        <table class="grouped-table">
+          <thead>
+            <tr class="grp-head">
+              <th></th>
+              <th class="grp-sig" colspan="3">SIGNAL</th>
+              <th class="grp-router" colspan="2">ROUTER</th>
+              <th class="grp-gate" colspan="3">CONTEXT</th>
+              <th class="grp-router" colspan="1">DECISION</th>
+              <th class="grp-out" colspan="1">OUTCOME</th>
+            </tr>
+            <tr>
+              <th></th>
+              <th>Time · Pair</th><th>Event</th><th>Src · Health</th>
+              <th>Dir · Conf</th><th>ZSS</th>
+              <th>Price</th><th>Vol</th><th>Zone</th>
+              <th>Decision</th>
+              <th>#PAPER</th>
+            </tr>
+          </thead>
+          <tbody id="router-decision-rows"><tr><td colspan="11" style="text-align:center;color:var(--muted)">Loading…</td></tr></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- Stack performance cards -->
+    <section class="panel">
+      <div class="panel-heading">
+        <div><p class="eyebrow">STACK PERFORMANCE</p><h2>Paper portfolio · per-stack metrics</h2></div>
+      </div>
+      <div id="stack-cards" style="display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:14px;margin-top:18px">
+        <p style="color:var(--muted);font:9px ui-monospace,monospace;grid-column:1/-1">Loading stack metrics…</p>
+      </div>
+    </section>
+
+    <!-- Attribution stats -->
+    <section class="panel" id="attribution-panel">
+      <div class="panel-heading">
+        <div><p class="eyebrow">WIN RATE ATTRIBUTION</p><h2>Performance by signal context</h2></div>
+        <span id="attr-totals-tag" style="font:700 9px ui-monospace,monospace;color:var(--muted)">—</span>
+      </div>
+      <div class="report-metrics" style="margin-bottom:16px">
+        <article><span>Closed trades</span><strong id="at-count">—</strong></article>
+        <article><span>Win rate</span><strong id="at-wr">—</strong></article>
+        <article><span>Profit factor</span><strong id="at-pf">—</strong></article>
+        <article><span>Avg R-multiple</span><strong id="at-r">—</strong></article>
+        <article><span>Total PnL</span><strong id="at-pnl">—</strong></article>
+      </div>
+      <div style="display:grid;grid-template-columns:1fr 1fr;gap:16px">
+        <div>
+          <p class="eyebrow" style="margin-bottom:6px">BY LEVEL TYPE</p>
+          <div class="data-table"><table>
+            <thead><tr><th>Level</th><th>N</th><th>Win%</th><th>PF</th></tr></thead>
+            <tbody id="attr-level-rows"><tr><td colspan="4" style="text-align:center;color:var(--muted)">No data yet</td></tr></tbody>
+          </table></div>
+        </div>
+        <div>
+          <p class="eyebrow" style="margin-bottom:6px">BY EDGE TIER</p>
+          <div class="data-table"><table>
+            <thead><tr><th>Tier</th><th>N</th><th>Win%</th><th>PF</th></tr></thead>
+            <tbody id="attr-edge-rows"><tr><td colspan="4" style="text-align:center;color:var(--muted)">No data yet</td></tr></tbody>
+          </table></div>
+          <p class="eyebrow" style="margin:14px 0 6px">BY REGIME</p>
+          <div class="data-table"><table>
+            <thead><tr><th>Regime</th><th>N</th><th>Win%</th><th>PF</th></tr></thead>
+            <tbody id="attr-regime-rows"><tr><td colspan="4" style="text-align:center;color:var(--muted)">No data yet</td></tr></tbody>
+          </table></div>
+        </div>
+      </div>
+    </section>
+
+    <!-- Combined: fingerprint edge database + live level reactions -->
+    <section class="panel" id="fp-browser-panel">
+      <div class="panel-heading">
+        <div><p class="eyebrow">FINGERPRINT INTELLIGENCE</p><h2>Edge database <span style="color:var(--muted);font-size:11px">+ live reactions</span> — click an edge row to inspect</h2></div>
+        <div style="display:flex;gap:8px;align-items:center">
+          <select id="fp-pair-filter" style="background:#06140e;color:var(--green);border:1px solid var(--line);padding:5px 8px;font:750 8px ui-monospace,monospace">
+            <option value="">All pairs</option>
+          </select>
+          <select id="fp-tf-filter" style="background:#06140e;color:var(--green);border:1px solid var(--line);padding:5px 8px;font:750 8px ui-monospace,monospace">
+            <option value="">All TFs</option>
+            <option value="5m">5m</option><option value="15m">15m</option><option value="1h">1h</option>
+          </select>
+          <label style="font:8px ui-monospace,monospace;color:var(--muted);display:flex;gap:4px;align-items:center">
+            <input type="checkbox" id="fp-edge-only" checked> Edge only
+          </label>
+        </div>
+      </div>
+      <p class="eyebrow" style="margin:14px 0 6px;color:var(--cyan)">EDGE AGGREGATES <span style="color:var(--muted)">— statistical edges per level type</span></p>
+      <div class="data-table wide-table">
+        <table>
+          <thead><tr>
+            <th>Pair</th><th>TF</th><th>Level Type</th><th>Edge %</th><th>Samples</th><th>Bull%</th><th>Top Pattern</th><th>Direction</th><th>Status</th>
+          </tr></thead>
+          <tbody id="fp-browser-rows"><tr><td colspan="9" style="text-align:center;color:var(--muted)">Loading…</td></tr></tbody>
+        </table>
+      </div>
+      <p class="eyebrow" style="margin:18px 0 6px;color:var(--amber)">LIVE REACTIONS <span style="color:var(--muted)">— most recent level touches &amp; their outcomes</span></p>
+      <div class="data-table wide-table">
+        <table>
+          <thead><tr>
+            <th>Age</th><th>Pair</th><th>Level Type</th><th>TF</th><th>Pattern</th><th>ZSS</th><th>Vol</th><th>Outcome</th>
+          </tr></thead>
+          <tbody id="reactions-body"><tr><td colspan="8" style="text-align:center;color:var(--muted)">Loading…</td></tr></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- Zone scanner + auto-signal -->
+    <section class="panel">
+      <div class="panel-heading">
+        <div><p class="eyebrow">AUTONOMOUS SIGNAL ENGINE</p><h2>Zone scanner &amp; auto-signal config</h2></div>
+        <span class="tag" id="zone-scanner-status">SCANNING</span>
+      </div>
+      <div class="report-metrics" style="margin-bottom:14px">
+        <article><span>Pairs with zones</span><strong id="z-pairs">—</strong></article>
+        <article><span>Total zones</span><strong id="z-total">—</strong></article>
+        <article><span>Confirmed active</span><strong id="z-confirmed" style="color:var(--green)">—</strong></article>
+        <article><span>Last scan</span><strong id="z-scan-age">—</strong></article>
+        <article><span>Auto-signal</span><strong id="z-auto">—</strong></article>
+        <article><span>Min confidence</span><strong id="z-conf">—</strong></article>
+        <article><span>Max auto open</span><strong id="z-max">—</strong></article>
+        <article><span>Notional USD</span><strong id="z-notional">—</strong></article>
+        <article><span>Paper open now</span><strong id="z-open-now" style="color:var(--cyan)">—</strong></article>
+        <article><span>Paper capacity</span><strong id="z-capacity">—</strong></article>
+      </div>
+      <div style="display:flex;gap:26px;align-items:flex-end;flex-wrap:wrap;margin-top:14px;padding-top:14px;border-top:1px solid var(--line)">
+        <p class="eyebrow" style="flex:1 1 100%;margin:0 0 2px;color:rgba(113,148,131,.7);letter-spacing:.16em">PAPER ENGINE KNOBS · drag / scroll / arrow-keys</p>
+        <div class="knob-row">
+          <input id="ctrl-paper-max" type="number" min="1" max="10">
+          <input id="ctrl-paper-notional" type="number" min="1" max="500">
+        </div>
+        <button class="primary" id="ctrl-paper-save" type="button" style="align-self:flex-end">Save paper controls</button>
+        <span id="ctrl-paper-result" style="font:8px ui-monospace,monospace;color:var(--muted);align-self:flex-end"></span>
+      </div>
+      <p class="eyebrow" style="margin-bottom:6px;margin-top:14px">TOP CONFIRMED ZONES</p>
+      <div id="zone-top-list" style="min-height:40px"></div>
+    </section>
+
+    <!-- Proof of restraint -->
+    <section class="panel">
+      <div class="panel-heading">
+        <div><p class="eyebrow">RISK REFUSALS</p><h2>Proof of restraint</h2></div>
+      </div>
+      <div class="report-metrics">
+        <article><span>Total refusals</span><strong id="r-total">—</strong></article>
+        <article><span>Notional protected</span><strong id="r-protected">—</strong></article>
+        <article><span>Top gate</span><strong id="r-top-gate">—</strong></article>
+        <article><span>Kill-switch blocks</span><strong id="r-kill">—</strong></article>
+        <article><span>Drawdown blocks</span><strong id="r-dd">—</strong></article>
+        <article><span>Stale data blocks</span><strong id="r-stale">—</strong></article>
+        <article><span>Allowlist blocks</span><strong id="r-allow">—</strong></article>
+        <article><span>Confidence blocks</span><strong id="r-conf">—</strong></article>
+      </div>
+      <div class="data-table wide-table" style="margin-top:14px">
+        <table>
+          <thead><tr><th>Gate</th><th>Pair</th><th>Reason</th><th>Would-trade</th><th>Protected</th><th>When</th></tr></thead>
+          <tbody id="restraint-rows"><tr><td colspan="6" style="text-align:center;color:var(--muted)">Loading…</td></tr></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- Full position ledger -->
+    <section class="panel">
+      <div class="panel-heading">
+        <div><p class="eyebrow">PAPER POSITIONS</p><h2>Position ledger — open · closed · errored</h2></div>
+      </div>
+      <div class="pos-tabs" id="paper-pos-tabs">
+        <button class="pos-tab active" data-postab="open">OPEN<span class="pt-count" id="paper-tab-open">—</span></button>
+        <button class="pos-tab" data-postab="closed">CLOSED<span class="pt-count" id="paper-tab-closed">—</span></button>
+        <button class="pos-tab" data-postab="errored">ERRORED<span class="pt-count" id="paper-tab-errored">—</span></button>
+        <button class="pos-tab" data-postab="all">ALL<span class="pt-count" id="paper-tab-all">—</span></button>
+      </div>
+      <div class="data-table wide-table">
+        <table>
+          <thead><tr>
+            <th>Status</th><th>Pair</th><th>Side</th><th>Entry</th><th>Stop</th><th>TP</th><th>Mark/Exit</th><th>Notional</th><th>PnL</th><th>Level</th><th>Opened</th><th>Action</th>
+          </tr></thead>
+          <tbody id="positions-rows"><tr><td colspan="12" style="text-align:center;color:var(--muted)">Loading…</td></tr></tbody>
+        </table>
+      </div>
+    </section>
+
+    <!-- x402 VoI journal -->
+    <section class="panel">
+      <div class="panel-heading">
+        <div><p class="eyebrow">x402 VALUE-OF-INFORMATION</p><h2>Paid intelligence journal</h2></div>
+      </div>
+      <div class="report-metrics">
+        <article><span>Attempts</span><strong id="x402-attempts">—</strong></article>
+        <article><span>Approved</span><strong id="x402-approved">—</strong></article>
+        <article><span>Rejected</span><strong id="x402-rejected">—</strong></article>
+        <article><span>Changed decisions</span><strong id="x402-changed">—</strong></article>
+        <article><span>Total spent</span><strong id="x402-spent">—</strong></article>
+        <article><span>Per-call cap</span><strong>$0.05</strong></article>
+      </div>
+      <div class="data-table wide-table" style="margin-top:14px">
+        <table>
+          <thead><tr><th>Decision</th><th>Provider</th><th>Cost</th><th>Approved</th><th>Changed</th><th>When</th></tr></thead>
+          <tbody id="x402-rows"><tr><td colspan="6" style="text-align:center;color:var(--muted)">Loading…</td></tr></tbody>
+        </table>
+      </div>
+    </section>
+
+  </main>
+
+  <!-- Fingerprint detail modal -->
+  <div class="modal-overlay" id="fp-modal" role="dialog" aria-modal="true">
+    <div class="modal-box">
+      <button class="modal-close" id="fp-modal-close">✕ CLOSE</button>
+      <p class="eyebrow" style="margin:0 0 2px">FINGERPRINT REPORT</p>
+      <h2 id="fp-modal-title" style="margin:4px 0 4px;font-size:18px">—</h2>
+      <p id="fp-modal-subtitle" style="font:8px ui-monospace,monospace;color:var(--muted);margin:0 0 20px">Loading…</p>
+      <div id="fp-modal-content"></div>
+    </div>
+  </div>
+
+  <script src="/trace.js"></script>
+  <script src="/paper_stacks.js"></script>
+</body>
+</html>

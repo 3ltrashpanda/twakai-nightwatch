@@ -1,0 +1,11 @@
+{
+  "mcpServers": {
+    "cmc-mcp": {
+      "type": "http",
+      "url": "https://mcp.coinmarketcap.com/mcp",
+      "headers": {
+        "X-CMC-MCP-API-KEY": "f5d1285a2e6a468eaf36acf0662badbd"
+      }
+    }
+  }
+}

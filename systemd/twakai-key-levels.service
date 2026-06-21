@@ -1,0 +1,20 @@
+[Unit]
+Description=TwakAI Key Level Scanner (oneshot — detect S/R zones + queue pending signals)
+Documentation=file:///home/trashpanda/repos/ft_userdata/docs/night-watch-control-plane.md
+After=twakai-market-data.service
+# Runs as oneshot triggered by twakai-key-levels.timer
+
+[Service]
+Type=oneshot
+WorkingDirectory=/home/trashpanda/repos/ft_userdata
+ExecStart=/home/trashpanda/repos/ft_userdata/bin/python scripts/run_key_level_scanner.py --once
+Environment=HOME=/home/trashpanda
+Environment=PATH=/home/trashpanda/repos/ft_userdata/bin:/home/trashpanda/.npm-global/bin:/home/trashpanda/.local/bin:/usr/local/bin:/usr/bin:/bin
+Environment=PYTHONUNBUFFERED=1
+TimeoutStartSec=120
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=twakai-key-levels
+
+[Install]
+WantedBy=twakai.target
