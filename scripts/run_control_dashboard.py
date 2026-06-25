@@ -146,8 +146,31 @@ class DashboardHandler(SimpleHTTPRequestHandler):
         if path == "/api/x402/journal":
             self._json_response(200, self.trading_lab.x402_journal())
             return
+        if path == "/api/x402/intel-endpoints":
+            cfg = self.trading_lab._live_auto_signal_config()
+            endpoints = cfg.get("x402_intel_endpoints") or []
+            daily_cap = float(cfg.get("x402_intel_daily_cap_usd", 0.50))
+            gate = self.trading_lab._x402_gate()
+            daily_spent = sum(
+                float(r.get("quoted_cost_usd", 0))
+                for r in gate.today_purchases()
+                if r.get("approved") and r.get("provider", "").startswith("x402_intel")
+            )
+            self._json_response(200, {
+                "endpoints": endpoints,
+                "daily_cap_usd": daily_cap,
+                "daily_spent_usd": round(daily_spent, 4),
+                "daily_remaining_usd": round(max(0.0, daily_cap - daily_spent), 4),
+            })
+            return
         if path == "/api/ingest/status":
             self._json_response(200, self.trading_lab.ingest_status())
+            return
+        if path == "/api/coverage":
+            try:
+                self._json_response(200, self.trading_lab.coverage())
+            except Exception as exc:
+                self._json_response(500, {"error": str(exc)})
             return
         if path == "/api/key-levels":
             try:
@@ -160,6 +183,15 @@ class DashboardHandler(SimpleHTTPRequestHandler):
             return
         if path == "/api/stacks/dashboard":
             self._json_response(200, self.trading_lab.stacks_dashboard())
+            return
+        if path == "/api/scanner/volume":
+            # Latest CMC volume/velocity scanner output (written by the scanner timer).
+            import json as _json
+            p = REPO_ROOT / "user_data" / "signals" / "cmc_volume_scanner.json"
+            try:
+                self._json_response(200, _json.loads(p.read_text(encoding="utf-8")))
+            except (OSError, ValueError):
+                self._json_response(200, {"generated_at": 0, "top": [], "scanned": 0})
             return
         if path == "/api/maintenance/status":
             self._json_response(200, self.trading_lab.db_maintenance_status())
@@ -268,7 +300,33 @@ class DashboardHandler(SimpleHTTPRequestHandler):
                 self._json_response(200, state.to_dict())
                 return
             if path == "/api/risk":
-                state = self.control_plane.set_risk_policy(body)
+                # Unified risk panel: control_state.risk is the policy of record, but
+                # several execution-facing fields are consumed by the auto-signal loop
+                # from live_auto_signal.json (max_open_auto, min_confidence, notional,
+                # composite gate, trailing). Mirror those so ONE panel drives the router.
+                body = dict(body or {})
+                exec_cfg: dict = {}
+                # Mirror true risk fields that the live loop reads under different names.
+                if "max_open_positions" in body:
+                    exec_cfg["max_open_auto"] = int(body["max_open_positions"])
+                if "minimum_confidence" in body:
+                    exec_cfg["min_confidence"] = float(body["minimum_confidence"])
+                # Execution-only fields: route to live_auto_signal, strip from risk body
+                # (set_risk_policy rejects unknown keys).
+                for _k in ("notional_usd", "min_composite_score", "trail_after_profit_pct"):
+                    if _k in body:
+                        exec_cfg[_k] = body.pop(_k)
+                state = (
+                    self.control_plane.set_risk_policy(body)
+                    if body
+                    else self.control_plane.load_state()
+                )
+                if exec_cfg:
+                    try:
+                        self.trading_lab.set_live_auto_signal(exec_cfg)
+                    except (ValueError, OSError) as _exc:
+                        self._json_response(400, {"error": f"exec policy: {_exc}"})
+                        return
                 self._json_response(200, state.to_dict())
                 return
             if path in ("/api/heartbeat", "/api/twak/heartbeat"):
@@ -285,6 +343,13 @@ class DashboardHandler(SimpleHTTPRequestHandler):
             if path == "/api/x402/quote":
                 quote = self.control_plane.quote_x402(str(body.get("url", "")))
                 self._json_response(200, quote)
+                return
+            if path == "/api/x402/intel-quote":
+                url = str(body.get("url", ""))
+                symbol = str(body.get("symbol", "BTC")).upper()
+                url_resolved = url.format(symbol=symbol, pair=f"{symbol}/USDT")
+                quote = self.trading_lab._x402_quote_intel(url_resolved)
+                self._json_response(200, {"url": url_resolved, "quote": quote})
                 return
             if path == "/api/skills/add":
                 skill = self.trading_lab.add_skill(body)

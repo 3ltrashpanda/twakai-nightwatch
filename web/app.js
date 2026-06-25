@@ -719,6 +719,19 @@ async function refreshServiceHealth() {
       clearForegroundAlert();   // Claude recovered
     }
 
+    // Gemini (agy) backup brain — warn if it needs re-login (Claude is primary,
+    // so this is a warning, not critical). Surfaces full AI-redundancy issues.
+    const ag = h.agy_auth || {};
+    if (ag.status === "login_required") {
+      showForegroundAlert("gemini-login", "warning", "Gemini backup AI re-login needed",
+        (ag.detail || "Run `agy -p \"hi\"` on the host to restore AI redundancy."));
+    } else if (ag.status === "unavailable") {
+      showForegroundAlert("gemini-unavail", "warning", "Gemini backup AI unavailable",
+        ag.detail || "Only Claude is covering the router right now.");
+    } else if (_alertSignature === "gemini-login" || _alertSignature === "gemini-unavail") {
+      clearForegroundAlert();   // Gemini recovered
+    }
+
     if (h.stale) {
       chip.dataset.state = "warn";
       value.textContent = `watchdog stale (${Math.round((h.age_seconds || 0) / 60)}m) — may be down`;

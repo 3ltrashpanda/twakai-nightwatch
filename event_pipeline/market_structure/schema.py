@@ -267,6 +267,11 @@ _MIGRATION_COLUMNS = {
         "source": "TEXT", "event_type": "TEXT", "confidence_kind": "TEXT",
         "zone_id": "TEXT", "health_state": "TEXT",
     },
+    "liquidity_zones": {
+        # Zone classification: "major" (1d/1w/1mo) or "minor" (1h/4h).
+        # Quantifies the structural importance of the level.
+        "classification": "TEXT NOT NULL DEFAULT 'minor'",
+    },
 }
 
 # Run the schema DDL once per process. Critically: re-running ALTER TABLE on

@@ -1,0 +1,141 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>TwakAI - Mapping Coverage</title>
+  <link rel="stylesheet" href="/styles.css">
+  <style>
+    /* ── Page-scoped styles (additive; nothing in styles.css is touched) ── */
+    .cov-summary { display:flex; flex-wrap:wrap; gap:14px; margin:0 0 18px; }
+    .cov-stat {
+      flex:1 1 150px; min-width:140px; border:1px solid var(--line);
+      background:var(--panel); padding:14px 16px;
+    }
+    .cov-stat span { display:block; color:var(--muted); font:750 9px ui-monospace,monospace; letter-spacing:.1em; margin-bottom:7px; }
+    .cov-stat strong { display:block; color:var(--green); font:750 22px ui-monospace,monospace; }
+    .cov-stat small { color:var(--muted); font:11px ui-monospace,monospace; }
+    .cov-stat.warn strong { color:var(--amber); }
+    .cov-stat.bad strong { color:var(--red); }
+
+    .cov-controls { display:flex; flex-wrap:wrap; gap:10px; align-items:center; margin:0 0 14px; }
+    .cov-controls input, .cov-controls select {
+      background:rgba(1,9,6,.7); border:1px solid var(--line); color:var(--green);
+      font:12px ui-monospace,monospace; padding:8px 10px;
+    }
+    .cov-controls label { color:var(--muted); font:750 9px ui-monospace,monospace; letter-spacing:.08em; display:flex; gap:6px; align-items:center; }
+
+    .cov-table-wrap { overflow-x:auto; border:1px solid var(--line); background:var(--panel); }
+    table.cov-table { border-collapse:collapse; width:100%; font:12px ui-monospace,monospace; }
+    table.cov-table th, table.cov-table td { padding:9px 11px; text-align:right; white-space:nowrap; border-bottom:1px solid var(--line); }
+    table.cov-table th:first-child, table.cov-table td:first-child { text-align:left; }
+    table.cov-table th {
+      position:sticky; top:0; background:rgba(2,12,8,.96); color:var(--muted);
+      font:750 9px ui-monospace,monospace; letter-spacing:.08em; cursor:pointer; user-select:none;
+      z-index:2;
+    }
+    table.cov-table th:hover { color:var(--green); }
+    table.cov-table th.sorted::after { content:' ▾'; color:var(--green); }
+    table.cov-table th.sorted.asc::after { content:' ▴'; }
+    table.cov-table tr:hover td { background:rgba(7,35,24,.4); }
+    td.pair-cell { color:var(--green); font-weight:750; }
+    td.pair-cell.notmapped { color:var(--muted); }
+    .ineligible td.pair-cell { color:var(--muted); }
+
+    /* per-timeframe chips */
+    .tf-grid { display:flex; gap:3px; justify-content:flex-start; }
+    .tf-chip {
+      display:inline-flex; flex-direction:column; align-items:center; gap:2px;
+      min-width:30px; padding:3px 4px; border:1px solid var(--line);
+      font:700 8px ui-monospace,monospace; color:var(--muted); line-height:1;
+    }
+    .tf-chip b { font-size:9px; letter-spacing:.02em; }
+    .tf-chip.live { color:var(--green); border-color:rgba(105,255,173,.4); background:rgba(7,35,24,.5); }
+    .tf-chip.stale { color:var(--amber); border-color:rgba(255,195,92,.35); }
+    .tf-chip.missing { color:rgba(113,148,131,.4); border-style:dashed; }
+    .tf-chip.comp b { text-decoration:underline; text-underline-offset:2px; }
+
+    .num-zero { color:rgba(113,148,131,.5); }
+    .num-green { color:var(--green); }
+    .age-live { color:var(--green); }
+    .age-stale { color:var(--amber); }
+    .age-dead { color:var(--red); }
+    .badge-elig { color:var(--cyan); font-size:9px; border:1px solid rgba(80,230,255,.3); padding:1px 5px; }
+    .badge-noelig { color:var(--muted); font-size:9px; opacity:.6; }
+    .cov-note { color:var(--muted); font:11px/1.6 ui-monospace,monospace; margin:14px 0 0; max-width:780px; }
+    .cov-note b { color:var(--amber); }
+    .cov-foot { color:var(--muted); font:11px ui-monospace,monospace; margin:10px 0 28px; }
+  </style>
+</head>
+<body>
+  <canvas id="chain-field" aria-hidden="true"></canvas>
+  <div class="noise"></div><div class="scanline"></div>
+  <header class="compact-header">
+    <div class="brand-block">
+      <p class="eyebrow">MARKET STRUCTURE COVERAGE</p>
+      <h1><span>TwakAI</span> - Mapping Coverage</h1>
+      <p class="sponsor-subtitle">Every approved token, every timeframe — zones, trendlines, channels &amp; events at a glance.</p>
+    </div>
+    <div class="status-pill" id="cov-status-pill"><span></span> CHECKING</div>
+  </header>
+  <nav class="app-nav">
+    <a href="/">CONTROL DECK</a>
+    <a href="/skills.html">TRADING SKILLS</a>
+    <a href="/lab.html">STRATEGY LAB</a>
+    <a href="/paper_stacks.html">PAPER STACKS</a>
+    <a href="/live_stacks.html">LIVE STACKS</a>
+    <a class="active" href="/coverage.html">COVERAGE</a>
+    <a href="/agent.html">CODEX AGENT</a>
+  </nav>
+  <main>
+
+    <!-- Top-line summary -->
+    <section class="panel" style="margin-bottom:18px">
+      <div class="panel-heading">
+        <div><p class="eyebrow">FULL UNIVERSE SNAPSHOT</p><h2>Coverage summary</h2></div>
+        <div id="cov-scan-age" style="font:750 9px ui-monospace,monospace;color:var(--muted)">—</div>
+      </div>
+      <div class="cov-summary" id="cov-summary"></div>
+    </section>
+
+    <!-- Filters / controls -->
+    <section class="panel" style="margin-bottom:18px">
+      <div class="cov-controls">
+        <input type="search" id="cov-search" placeholder="filter pair (e.g. BTC)" autocomplete="off">
+        <label>VIEW
+          <select id="cov-filter">
+            <option value="all">All pairs</option>
+            <option value="eligible" selected>Competition-eligible</option>
+            <option value="mapped">Mapped only</option>
+            <option value="eligible_mapped">Eligible + mapped</option>
+            <option value="gaps">Gaps (eligible, not fully mapped)</option>
+          </select>
+        </label>
+        <label><input type="checkbox" id="cov-autorefresh" checked> AUTO-REFRESH 20s</label>
+        <button id="cov-refresh" type="button" style="background:rgba(1,9,6,.7);border:1px solid var(--line);color:var(--green);font:750 9px ui-monospace,monospace;padding:8px 14px;cursor:pointer;letter-spacing:.08em">REFRESH NOW</button>
+        <span id="cov-rowcount" style="color:var(--muted);font:11px ui-monospace,monospace;margin-left:auto"></span>
+      </div>
+
+      <div class="cov-table-wrap">
+        <table class="cov-table" id="cov-table">
+          <thead>
+            <tr id="cov-head"></tr>
+          </thead>
+          <tbody id="cov-body"></tbody>
+        </table>
+      </div>
+
+      <p class="cov-note">
+        <b>Timeframe chips</b> show candle coverage per TF; <span style="color:var(--green)">green</span> = live,
+        <span style="color:var(--amber)">amber</span> = stale, dashed = not mapped. Underlined TF labels (1h/4h/1d/1w)
+        are the competition timeframes (1H / 4H / 24H / 1M). <b>Trendlines</b> = regression-channel fingerprints
+        (regression_upper / lower). <b>Channels</b> = pivot-high/low &amp; equal-high/low structural fingerprints.
+        <b>Zones</b> = active liquidity zones (clustered key levels). <b>Events</b> = signals generated for the pair.
+      </p>
+      <p class="cov-foot" id="cov-foot"></p>
+    </section>
+
+  </main>
+  <script src="/coverage.js"></script>
+</body>
+</html>

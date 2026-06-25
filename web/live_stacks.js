@@ -559,7 +559,13 @@ function renderLiveRouterDecisions(dash) {
 
   tbody.innerHTML = signals.map((s, idx) => {
     const result    = s.dispatch_result || '';
-    const dirColor  = (s.direction||'').includes('long') || (s.direction||'').includes('bull') ? 'var(--green)' : '#f66';
+    const _evtLow   = (s.event_type || s.level_type || '').toLowerCase();
+    const _isBear   = ['cross_below','fvg_bearish','_bearish','cross_under','death_cross',
+                        'macd_cross_down','exit_overbought','accel_flip_down','obv_distribution',
+                        'sma_cross_below','ema_cross_below','regression_upper','rsi_overbought',
+                        'bb_upper_touch','bearish_signal','toxic_event'].some(t => _evtLow.includes(t))
+                   || result.includes('bearish_signal') || result.includes('toxic_event');
+    const dirColor  = _isBear ? '#f66' : 'var(--green)';
     const conf      = typeof s.confidence === 'number' ? s.confidence : null;
     const rt        = Twak.parseRouter(result);
     // ZSS (Zone Strength Score) comes from the signal's zone touch when present;
@@ -611,14 +617,14 @@ function renderLiveRouterDecisions(dash) {
       <td><span style="font:700 7px ui-monospace,monospace;color:${srcColor};border:1px solid ${srcColor};border-radius:3px;padding:1px 5px;white-space:nowrap">${srcLabel}</span></td>
       <td style="text-align:center">${health ? `<span style="font:700 7px ui-monospace,monospace;color:${healthColor}" title="coin health">${health.slice(0,4).toUpperCase()}</span>` : '<span style="color:var(--muted);font-size:8px">—</span>'}</td>
       <td class="seg-router">
-        <span style="color:${dirColor};font:700 9px ui-monospace,monospace">${(s.direction||'—').toUpperCase().slice(0,4)}</span>
+        <span style="color:${dirColor};font:700 9px ui-monospace,monospace">${_isBear ? 'BEAR' : (s.direction||'LONG').toUpperCase().slice(0,4)}</span>
         <span style="font-size:8px;color:var(--muted)"> · ${conf != null ? (conf*100).toFixed(0)+'%' : '—'}</span>
       </td>
       <td style="white-space:nowrap">${zssBar}</td>
       <td style="font:9px ui-monospace,monospace">${Twak.fmtPrice(s.event_price)}</td>
       <td style="text-align:center">${Twak.volCell(s.event_volume_ratio)}</td>
       <td>${Twak.zoneCell(s.zone_context)}</td>
-      <td><span class="dpill ${dCls}" title="${isRule ? '⚠ Rule fallback — Claude was unavailable' : source ? 'Claude AI decision' : 'Pre-filter / gate skip'}">${source ? source+': ' : ''}${routeAction}</span>
+      <td><span class="dpill ${dCls}" title="${isRule ? (result.toLowerCase().includes('claude unavailable') ? '⚠ Rule fallback — Claude was unavailable' : 'Pre-flight filter ran — no qualifying setup') : source ? 'Claude AI decision' : 'Pre-filter / gate skip'}">${source ? source+': ' : ''}${routeAction}</span>
         ${reasonPlain ? `<div class="route-reason" style="font:8px/1.3 ui-monospace,monospace;color:var(--muted);margin-top:3px;max-width:240px">${reasonPlain.replace(/</g,'&lt;')}</div>` : ''}</td>
       <td class="seg-out">${liveCell}</td>
     </tr>`;
@@ -645,11 +651,12 @@ function _renderLivePipelineStrip(dash, signals) {
 
   // router stats from recent signals
   const reached = signals.filter(s => (s.dispatch_result||'').includes('ai_router:'));
-  const ruleN = reached.filter(s => (s.dispatch_result||'').includes('rule_fallback')).length;
-  const aiN = reached.length - ruleN;
+  const ruleN = reached.filter(s => (s.dispatch_result||'').toLowerCase().includes('claude unavailable')).length;
+  const filtN = reached.filter(s => (s.dispatch_result||'').includes('rule_fallback') && !(s.dispatch_result||'').toLowerCase().includes('claude unavailable')).length;
+  const aiN = reached.length - ruleN - filtN;
   const last = signals[0];
   const lastRt = last ? Twak.parseRouter(last.dispatch_result) : {};
-  set('pl-router', `${aiN} AI · ${ruleN} rule`);
+  set('pl-router', `${aiN} AI · ${filtN} filt · ${ruleN} rule`);
 
   const entered = signals.filter(s => (s.live_result||'').startsWith('opened:')).length;
   const skipped = signals.length - entered;
@@ -817,48 +824,28 @@ function renderLiveAttribution(dash) {
 
 // ── Live stack controls ────────────────────────────────────────────────────────
 
-function _initLiveKnobs() {
-  if (window.Twak && !$('ctrl-live-max')?._knobbed) {
-    Twak.makeKnob($('ctrl-live-max'),     { min:1, max:5,    step:1, label:'Max open',    unit:'TRADES' });
-    Twak.makeKnob($('ctrl-live-notional'),{ min:1, max:500,  step:1, label:'$ / trade',   unit:'USD' });
-    Twak.makeKnob($('ctrl-live-maxloss'), { min:0, max:1000, step:5, label:'Max daily loss', unit:'USD' });
-  }
-}
-
+// Execution-facing knobs now live INSIDE the unified #risk-knobs panel (data-exec="1").
+// They are sourced from live_auto_signal (the config the router actually reads) on every
+// dashboard refresh, and saved through /api/risk, which mirrors them back to
+// live_auto_signal.json server-side. The standalone "live execution limits" block was
+// removed — one panel is the single source of truth.
 function renderLiveGateKnobs(dash) {
+  if (_riskDirty) return;                       // don't clobber unsaved edits
   const cfg = dash.live_auto_signal || {};
-  _initLiveKnobs();
-  const maxIn  = $('ctrl-live-max');
-  const notIn  = $('ctrl-live-notional');
-  const lossIn = $('ctrl-live-maxloss');
-  const setKnob = (el, v) => { if (el && !el._filled) { el.value = v; el._filled = true; el._knobRender && el._knobRender(); } };
-  setKnob(maxIn,  cfg.max_open_auto ?? 3);
-  setKnob(notIn,  cfg.notional_usd ?? 50);
-  setKnob(lossIn, cfg.max_daily_loss_usd ?? 200);
+  const map = {
+    max_open_positions:     cfg.max_open_auto,
+    notional_usd:           cfg.notional_usd,
+    minimum_confidence:     cfg.min_confidence,
+    min_composite_score:    cfg.min_composite_score,
+    trail_after_profit_pct: cfg.trail_after_profit_pct,
+  };
+  document.querySelectorAll('#risk-knobs [data-exec]').forEach(input => {
+    const v = map[input.dataset.risk];
+    if (v == null) return;
+    input.value = v;
+    if (input._knobRender) input._knobRender();
+  });
 }
-
-$('ctrl-live-save')?.addEventListener('click', async () => {
-  const maxVal  = parseInt($('ctrl-live-max')?.value);
-  const notVal  = parseFloat($('ctrl-live-notional')?.value);
-  const lossVal = parseFloat($('ctrl-live-maxloss')?.value);
-  const res     = $('ctrl-live-result');
-  if (!maxVal || maxVal < 1 || maxVal > 5) { if (res) res.textContent = 'max open must be 1–5'; return; }
-  if (!notVal || notVal <= 0)              { if (res) res.textContent = '$ per trade must be > 0'; return; }
-  if (isNaN(lossVal) || lossVal < 0)      { if (res) res.textContent = 'max daily loss must be ≥ 0'; return; }
-  try {
-    await api('/api/live-trading/auto-signal', {
-      method: 'POST',
-      headers: {'Content-Type':'application/json'},
-      body: JSON.stringify({ max_open_auto: maxVal, notional_usd: notVal, max_daily_loss_usd: lossVal }),
-    });
-    if (res) { res.textContent = 'Saved ✓'; res.style.color = 'var(--cyan)'; }
-    const maxIn = $('ctrl-live-max'); const notIn = $('ctrl-live-notional'); const lossIn = $('ctrl-live-maxloss');
-    if (maxIn) maxIn._filled = false; if (notIn) notIn._filled = false; if (lossIn) lossIn._filled = false;
-    await loadDashboardData();
-  } catch(e) {
-    if (res) { res.textContent = e.message; res.style.color = '#f66'; }
-  }
-});
 
 // ── Adjustable capital defense (risk policy knobs — moved from control deck) ─────
 
@@ -883,6 +870,9 @@ async function loadRiskPolicy() {
     const data = await api('/api/state');
     const risk = data.risk || {};
     document.querySelectorAll('#risk-knobs [data-risk]').forEach(input => {
+      // Execution-facing knobs (max open, $/trade, min conf, composite, trail) are
+      // owned by renderLiveGateKnobs from live_auto_signal — the value the router reads.
+      if (input.dataset.exec) return;
       const v = risk[input.dataset.risk];
       if (v == null) return;
       input.value = v;
@@ -1086,6 +1076,63 @@ document.addEventListener('keydown', e => { if (e.key === 'Escape') closeFingerp
 
 // ── Bootstrap ─────────────────────────────────────────────────────────────────
 
+// ── CMC volume scanner panel ──────────────────────────────────────────────────
+function _scannerFmt(v, dec = 2, suffix = '') {
+  return (v == null || isNaN(v)) ? '—' : Number(v).toFixed(dec) + suffix;
+}
+
+async function loadVolumeScanner() {
+  const tbody = $('cmc-scanner-rows');
+  const tag   = $('cmc-scanner-tag');
+  const stats = $('cmc-scanner-stats');
+  if (!tbody) return;
+  try {
+    const d = await api('/api/scanner/volume');
+    const top = d.top || [];
+    const queued = top.filter(r => r.queued).length;
+    if (tag) {
+      const age = d.generated_at ? Math.round(Date.now()/1000 - d.generated_at) : null;
+      tag.textContent = `${d.scanned ?? 0} scanned · ${age != null ? ageStr(age) : '—'} ago`;
+      tag.style.color = (age != null && age < 240) ? 'var(--green)' : '#ff9';
+    }
+    if (stats) {
+      stats.innerHTML = `
+        <article><span>Scanned</span><strong>${d.scanned ?? 0}</strong></article>
+        <article><span>Queued</span><strong style="color:${queued?'var(--cyan)':'var(--muted)'}">${queued}</strong></article>
+        <article><span>Onboarded</span><strong>${(d.onboarded||[]).length}</strong></article>
+        <article><span>Re-fingerprinted</span><strong>${(d.refingerprinted||[]).length}</strong></article>`;
+    }
+    if (!top.length) {
+      tbody.innerHTML = '<tr><td colspan="9" style="text-align:center;color:var(--muted)">No scanner data yet</td></tr>';
+      return;
+    }
+    tbody.innerHTML = top.slice(0, 25).map(r => {
+      const sc = r.score || 0;
+      const scColor = sc >= 0.6 ? 'var(--green)' : sc >= 0.45 ? '#ff9' : 'var(--muted)';
+      const chg1h = r.chg_1h, chg24h = r.chg_24h;
+      const c1 = chg1h >= 0 ? 'var(--green)' : '#f66';
+      const c24 = chg24h >= 0 ? 'var(--green)' : '#f66';
+      const velPct = Math.round((r.vel_norm || 0) * 100);
+      const fp = r.fingerprint_bullish
+        ? `<span style="color:var(--green)">bullish e=${_scannerFmt(r.fp_edge,2)} (${r.fp_samples})</span>`
+        : `<span style="color:var(--muted)">${r.fp_samples ? 'edge '+_scannerFmt(r.fp_edge,2)+' ('+r.fp_samples+')' : 'no fingerprint'}</span>`;
+      return `<tr style="${r.queued?'background:rgba(0,224,255,.06)':''}">
+        <td><strong style="cursor:pointer;color:var(--cyan)" onclick="openFingerprintModal('${r.pair}')">${r.pair}</strong></td>
+        <td><strong style="color:${scColor}">${_scannerFmt(sc,3)}</strong></td>
+        <td>${_scannerFmt(r.vol_change_24h,0,'%')}</td>
+        <td style="font-size:9px;color:var(--muted)">${r.vol_velocity_per_min!=null?'$'+Number(r.vol_velocity_per_min).toLocaleString(undefined,{maximumFractionDigits:0}):'—'}</td>
+        <td><div style="background:rgba(255,255,255,.06);border-radius:3px;height:7px;width:46px;overflow:hidden"><div style="height:100%;width:${velPct}%;background:${velPct>60?'var(--green)':'var(--amber,#ff9)'}"></div></div></td>
+        <td style="color:${c1}">${_scannerFmt(chg1h,2,'%')}</td>
+        <td style="color:${c24}">${_scannerFmt(chg24h,2,'%')}</td>
+        <td style="font-size:8px">${fp}</td>
+        <td>${r.queued?'<span class="tag" style="color:var(--cyan);border-color:var(--cyan)">QUEUED</span>':''}</td>
+      </tr>`;
+    }).join('');
+  } catch (e) {
+    if (tag) { tag.textContent = 'scanner offline'; tag.style.color = '#f66'; }
+  }
+}
+
 async function refresh() {
   // Primary: dashboard (painted from cache instantly if available)
   await loadDashboardData();
@@ -1097,6 +1144,7 @@ async function refresh() {
     loadLivePassports(),
     loadSettledTrades(),
     loadRiskPolicy(),
+    loadVolumeScanner(),
   ]).catch(e => console.warn('secondary refresh error:', e));
 }
 

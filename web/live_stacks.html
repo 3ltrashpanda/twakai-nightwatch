@@ -23,6 +23,7 @@
     <a href="/lab.html">STRATEGY LAB</a>
     <a href="/paper_stacks.html">PAPER STACKS</a>
     <a class="active" href="/live_stacks.html">LIVE STACKS</a>
+    <a href="/coverage.html">COVERAGE</a>
     <a href="/agent.html">CODEX AGENT</a>
     <a class="nav-vault-link" href="/wallet.html">
       <svg class="nav-vault-svg" viewBox="0 0 20 20" fill="none" aria-hidden="true"><circle cx="10" cy="10" r="7.5" stroke="currentColor" stroke-width="1.2"/><ellipse cx="10" cy="10" rx="7.5" ry="3.2" stroke="currentColor" stroke-width="0.9" stroke-dasharray="4 3" class="vault-eq"/><line x1="10" y1="2.5" x2="10" y2="17.5" stroke="currentColor" stroke-width="0.9"/><circle cx="10" cy="10" r="2" fill="currentColor"/></svg>VAULT
@@ -58,7 +59,15 @@
       </div>
       <div style="display:flex;gap:18px;align-items:flex-end;flex-wrap:wrap;margin-top:10px;padding-top:12px;border-top:1px solid var(--line)">
         <p class="eyebrow" style="flex:1 1 100%;margin:0 0 2px;color:rgba(255,82,99,.62);letter-spacing:.16em">CAPITAL DEFENSE · RISK OVERRIDES PROFIT · drag / scroll / arrow-keys</p>
+
+        <!-- Unified risk policy — single source of truth. Writes control_state.json risk
+             via /api/risk, which mirrors execution-facing fields (max open, $/trade,
+             composite gate, trailing, min conf) into live_auto_signal.json so the router
+             honors one panel. -->
+        <p class="eyebrow" style="flex:1 1 100%;margin:10px 0 0;color:rgba(255,82,99,.62);letter-spacing:.16em">RISK POLICY · drives the live router</p>
         <div class="risk-knobs" id="risk-knobs">
+          <input data-risk="max_open_positions"            data-klabel="Max open"     data-unit=""    data-exec="1" type="range" min="1"    max="20"   step="1">
+          <input data-risk="notional_usd"                  data-klabel="$ / trade"    data-unit="USD" data-exec="1" type="range" min="1"    max="500"  step="1">
           <input data-risk="max_risk_per_trade_pct"        data-klabel="Risk/trade"   data-unit="%"   type="range" min="0.05" max="5"    step="0.05">
           <input data-risk="max_daily_loss_pct"            data-klabel="Daily loss"   data-unit="%"   type="range" min="0.25" max="15"   step="0.25">
           <input data-risk="operational_drawdown_stop_pct" data-klabel="DD stop"      data-unit="%"   type="range" min="1"    max="15"   step="0.25">
@@ -67,13 +76,14 @@
             <div class="knob knob-immutable"><div class="knob-hub"><span class="knob-val">15</span><small class="knob-unit">%</small></div></div>
           </div>
           <input data-risk="max_total_exposure_pct"        data-klabel="Max exposure" data-unit="%"   type="range" min="1"    max="100"  step="1">
-          <input data-risk="max_open_positions"            data-klabel="Max open"     data-unit=""    type="range" min="1"    max="20"   step="1">
           <input data-risk="max_strategy_stop_loss_pct"    data-klabel="Stop cap"     data-unit="%"   type="range" min="0.1"  max="15"   step="0.1">
           <input data-risk="max_slippage_bps"              data-klabel="Slippage"     data-unit="bps" type="range" min="1"    max="500"  step="1">
-          <input data-risk="minimum_confidence"            data-klabel="Min conf"     data-unit=""    type="range" min="0.5"  max="0.99" step="0.01">
+          <input data-risk="minimum_confidence"            data-klabel="Min conf"     data-unit=""    data-exec="1" type="range" min="0.5"  max="0.99" step="0.01">
+          <input data-risk="min_composite_score"           data-klabel="Min composite" data-unit=""  data-exec="1" type="range" min="0"    max="1"    step="0.01">
+          <input data-risk="trail_after_profit_pct"        data-klabel="Trail after"  data-unit="%"   data-exec="1" type="range" min="0"    max="15"   step="0.1">
           <input data-risk="loss_cooldown_minutes"         data-klabel="Cooldown"     data-unit="min" type="range" min="0"    max="1440" step="5">
         </div>
-        <button class="primary" id="save-risk" type="button" style="align-self:flex-end">Commit</button>
+        <button class="primary" id="save-risk" type="button" style="align-self:flex-end">Commit risk policy</button>
         <span id="risk-save-status" style="font:8px ui-monospace,monospace;color:var(--muted);align-self:flex-end">SAVED POLICY ACTIVE</span>
       </div>
 
@@ -146,6 +156,28 @@
     <!-- TWAK wallet detail removed-->
 
     <!-- Token Intelligence Grid -->
+    <!-- CMC volume scanner — always-on pre-move detection (volume velocity × fingerprint) -->
+    <section class="panel" id="cmc-scanner-panel">
+      <div class="panel-heading">
+        <div><p class="eyebrow">VOLUME SCANNER · CMC</p><h2>Pre-move detection · volume velocity × fingerprint</h2></div>
+        <span class="tag" id="cmc-scanner-tag" style="color:var(--muted)">LOADING…</span>
+      </div>
+      <div class="report-metrics" id="cmc-scanner-stats" style="margin-bottom:12px"></div>
+      <div class="data-table wide-table">
+        <table>
+          <thead><tr>
+            <th>Pair</th><th>Score</th><th>Vol Δ24h</th><th>Vol/min</th><th>Velocity</th><th>1h</th><th>24h</th><th>Fingerprint</th><th></th>
+          </tr></thead>
+          <tbody id="cmc-scanner-rows"><tr><td colspan="9" style="text-align:center;color:var(--muted)">Loading…</td></tr></tbody>
+        </table>
+      </div>
+      <p style="color:var(--muted);font:8px/1.6 ui-monospace,monospace;margin-top:10px">
+        Always-on (every 2&nbsp;min). A row is <strong style="color:var(--cyan)">QUEUED</strong> to the router only when a volume surge
+        coincides with a statistically bullish fingerprint — the dispatcher then applies all AI + risk gates. Watchlist pairs with no
+        Binance feed are onboarded from CMC and re-fingerprinted as their history grows.
+      </p>
+    </section>
+
     <section class="panel" id="workers-panel">
       <div class="panel-heading">
         <div><p class="eyebrow">TOKEN INTELLIGENCE ENGINE</p><h2>Live momentum · Watchlist</h2></div>

@@ -117,8 +117,12 @@ CONFLUENCE (stacked conviction — structural context, weigh against price actio
   components: {comps or 'none'}
   agreeing_fingerprints: {confl.get('agreement_count')} co-occurring
   htf_trend: 1h={htf.get('tf_1h')} 4h={htf.get('tf_4h')} gate=x{htf.get('gate')}{' BLOCK_LONG' if htf.get('block') else ''}
+  per_timeframe_trend: {htf.get('tf_trends')}{' (near-term bull inside a higher bear — a SHORT hold can ride it, sized down)' if htf.get('softened_by_near') else ''}
   candlestick: {candle.get('pattern')} ({candle.get('score')})
   level_significance: significant on {liq.get('tf_count', 0)} timeframes {tfs}; relative_volume_in_zone={liq.get('volume_rel')} (1.0 = highest-volume zone for this pair); liquidity_score={liq.get('score')}
+  zone_classification: {liq.get('classification', 'unknown')} (major=daily/weekly/monthly institutional level; minor=1h/4h intraday level)
+  zone_reactions: {liq.get('reaction_count', 0)} measured reactions; avg_atr_intensity={liq.get('reaction_rate', 0)}
+    → Major zones (1d/1w/1mo) carry far more weight — institutional money acts here. Minor zones need additional confluence (fingerprint + candlestick) to enter.
     → A sharp drop INTO a level that is significant on many timeframes AND holds high relative volume is a high-conviction bounce-long; size up when a reversal candle (engulfing/hammer) confirms, keep the stop just below the zone lower boundary.
   data_driven_exits: stop={ex.get('stop_price')} tp={ex.get('take_profit_price')} R={ex.get('expected_r')} time_stop={ex.get('time_stop_bars')}bars (from {ex.get('source')})
   learning_multiplier: x{learn.get('multiplier')} ({learn.get('samples')} realized samples)
@@ -155,6 +159,22 @@ FUNDAMENTALS / NEWS (current market context):
   sources: {', '.join(papa.get('sources', []))}
 """
 
+    # x402 paid market intelligence (sentiment, narrative) — most valuable signal
+    # when present because it reflects live on-chain and social data, not just technicals.
+    x402 = state.get("x402_intel") or {}
+    x402_block = ""
+    if x402 and not x402.get("skip"):
+        senti = str(x402.get("sentiment", "neutral")).lower()
+        narrative = str(x402.get("narrative", "")).strip()
+        x402_block = f"""
+X402 PAID MARKET INTEL (verified on-chain payment, high-trust):
+  sentiment: {senti}  score: {x402.get('score')}  source: {x402.get('source')}
+  narrative: {narrative or 'none'}
+  → Weight this heavily: it is derived from real-money intelligence data and has been
+    paid for specifically for this routing decision. Bullish intel at a support level
+    is a strong confirmation; bearish intel is a serious caution against entering a long.
+"""
+
     return f"""\
 Evaluate this market state and return a JSON trading decision.
 
@@ -175,7 +195,7 @@ INDICATORS:
   trend_regime: {indicators.get('trend_regime')}
   cycle_phase: {indicators.get('cycle_phase')}
   market_structure_context: {indicators.get('market_structure_context')}
-{fp_block}{confl_block}{papa_block}{portfolio_block}{caution_block}
+{fp_block}{confl_block}{papa_block}{x402_block}{portfolio_block}{caution_block}
 Respond with this exact JSON shape:
 {_DECISION_SHAPE}
 
@@ -203,7 +223,7 @@ def route(
     stack_id: str = "ai-router",
     feature_snapshot_id: str = "",
     model: str = "haiku",
-    timeout: int = 50,   # full-prompt calls run ~15-25s; headroom so spikes don't fall back to RULE
+    timeout: int = 90,   # generous so night-watch CPU contention never trips a timeout; full-prompt calls run ~15-25s; headroom so spikes don't fall back to RULE
 ) -> RouterDecision:
     """Call Claude to evaluate a market state and return a RouterDecision."""
     pair = state.get("pair", "unknown")
@@ -419,9 +439,25 @@ def _rule_based_fallback(
         and atr > 0
     )
 
+    # HIGH-CONVICTION DATA PATH. When the AI is down, a setup the STRUCTURE has
+    # already validated (strong zone or stacked confluence conviction, or a proven
+    # statistical edge) is enough to enter on the data alone. The candle body /
+    # volume / divergence gates already filtered the signal upstream, so we do not
+    # let rigid rsi/volume bands veto a setup the structure says is strong. This is
+    # what lets a 100% support bounce trade instead of being declined.
+    best_conv = max(conviction, confl_conviction)
+    proven_boost = float(confl.get("proven_edge_boost") or 0.0)
+    high_conviction_allowed = (
+        current_price > 0
+        and (direction == "long" or confl_dir == "long")
+        and rsi <= 78                                 # only block extreme overbought
+        and (best_conv >= 0.60 or proven_boost >= 0.06)
+    )
+
     # Stale live data → do not trade at all (price/structure untrustworthy).
     allowed = (
-        (zone_allowed or fp_allowed or confl_allowed or struct_allowed)
+        (zone_allowed or fp_allowed or confl_allowed or struct_allowed
+         or high_conviction_allowed)
         and not confl_htf_block and not confl_stale
     )
     strategy_name = "zone_support_bounce"
@@ -448,6 +484,13 @@ def _rule_based_fallback(
         stop_price = current_price - atr * 1.5
         strategy_name = struct_strategy
         score = struct_score
+    elif high_conviction_allowed:
+        strategy_name = "zone_support_bounce" if state_label == "support_bounce" else "ai_router"
+        score = best_conv if best_conv > 0 else 0.55
+        if level_lower > 0:
+            stop_price = level_lower * 0.997
+        elif atr > 0:
+            stop_price = current_price - atr * 1.5
 
     # Prefer the confluence engine's data-driven exits whenever they are present
     # and sane — they come from the actual reaction distribution, not a fixed mult.
@@ -476,6 +519,8 @@ def _rule_based_fallback(
         reason = f"rule_fallback:{struct_reason} score={struct_score:.2f} (Claude unavailable)"
     elif confl_allowed and not (zone_allowed or fp_allowed):
         reason = f"rule_fallback:confluence={confl_conviction:.2f} (Claude unavailable)"
+    elif high_conviction_allowed and not (zone_allowed or fp_allowed or confl_allowed or struct_allowed):
+        reason = f"rule_fallback:high_conviction={best_conv:.2f} edge_boost={proven_boost:.2f} (Claude unavailable)"
     else:
         reason = f"rule_fallback:{state_label} conv={confl_conviction:.2f} (Claude unavailable)"
 
@@ -685,7 +730,7 @@ _AGY_BIN = os.environ.get("AGY_BIN") or "/home/trashpanda/.local/bin/agy"
 _GEMINI_COOLDOWN_UNTIL = 0.0   # back off when agy is unauthenticated/unavailable
 
 
-def _gemini_call(prompt: str, *, model: "str | None" = None, timeout: int = 45) -> "str | None":
+def _gemini_call(prompt: str, *, model: "str | None" = None, timeout: int = 14) -> "str | None":
     """Additional AI brain via the Gemini `agy -p` CLI (OAuth — no API key).
     Used as a fallback when the Claude call fails, giving cross-PROVIDER
     redundancy (Google vs Anthropic) so an Anthropic outage doesn't drop us to
@@ -714,7 +759,10 @@ def _gemini_call(prompt: str, *, model: "str | None" = None, timeout: int = 45) 
                 out = out[out.find("{"): out.rfind("}") + 1]
             return out or None
     except subprocess.TimeoutExpired:
-        _GEMINI_COOLDOWN_UNTIL = time.time() + 600
+        # Transient slowness (load), NOT a login problem — short backoff so Gemini
+        # is available again quickly instead of dropping every event to rules for
+        # 10 min. (The long 600s cooldown above is only for genuine auth failures.)
+        _GEMINI_COOLDOWN_UNTIL = time.time() + 90
     except (subprocess.SubprocessError, OSError):
         pass
     return None
@@ -741,7 +789,7 @@ def _quick_parse(raw: "str | None") -> "tuple | None":
 
 
 def route_consensus(state: dict, *, stack_id: str = "ai-router", feature_snapshot_id: str = "",
-                    model: str = "haiku", timeout: int = 50) -> RouterDecision:
+                    model: str = "haiku", timeout: int = 90) -> RouterDecision:
     """Run BOTH AI brains independently and combine — for higher-quality alerts on
     high-stakes (live) entries:
       • both ENTER, same direction → boost conviction (engine agreement)

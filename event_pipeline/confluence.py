@@ -36,7 +36,9 @@ WEIGHTS = {
 
 # Multi-fingerprint matching
 FP_MIN_SAMPLES = 60        # below this a fingerprint is too thin to "agree"
-FP_FULL_AGREEMENT = 3      # this many agreeing fingerprints saturates the count factor
+FP_FULL_AGREEMENT = 3      # (legacy) kept for reference; stacking now uses FP_STACK_DECAY
+FP_STACK_DECAY = 0.5       # #1: each extra agreeing fingerprint adds DECAY^k * quality
+PROX_ATR_MULT = 1.5        # #2: a level counts within this many ATR; weight decays to 0 there
 
 # Learning multiplier (Bayesian shrinkage + fluke guard)
 LEARN_MIN_SAMPLES = 6      # below this the multiplier stays ~neutral
@@ -185,7 +187,7 @@ def detect_candlestick(candles: Sequence[dict]) -> dict:
 # --------------------------------------------------------------------------- #
 def multi_fingerprint_match(
     fingerprints: Sequence[dict],
-    active_level_types: set[str],
+    active_levels,
     *,
     direction: str = "long",
 ) -> tuple[list[dict], float, int]:
@@ -195,8 +197,21 @@ def multi_fingerprint_match(
     Returns (matched, score 0-1, agreement_count).
     A fingerprint agrees if it has an edge, enough samples, its dominant
     direction is bullish (for long), and its level_type is currently active.
+
+    `active_levels` is either a plain set[str] of active level_types (binary,
+    proximity weight 1.0) OR a dict[level_type -> proximity_weight in 0..1] that
+    GRADES each level by how close current price is to it (1.0 at the level,
+    decaying to 0 at PROX_ATR_MULT*ATR away). A fingerprint's contribution is
+    scaled by that proximity weight, so a setup scores higher the closer price is
+    and starts counting on the *approach* — not only on an exact touch.
+
+    Scoring (#1 — genuine stacking, no mean-dilution): the best agreeing signal
+    sets the floor at full weight; each additional agreeing fingerprint ADDS a
+    geometrically-decaying bonus (FP_STACK_DECAY^k * quality). Adding a weaker
+    co-signal can therefore only RAISE the score, never average it down.
     """
     want_bull = direction == "long"
+    is_map = isinstance(active_levels, dict)
     matched: list[dict] = []
     for fp in fingerprints:
         lt = fp.get("level_type")
@@ -204,22 +219,28 @@ def multi_fingerprint_match(
         edge = float(fp.get("directional_edge") or fp.get("edge") or 0.0)
         dom = str(fp.get("dominant_direction") or "")
         has_edge = bool(fp.get("has_edge"))
-        if active_level_types and lt not in active_level_types:
+        if active_levels and lt not in active_levels:
             continue
+        # #2 — graded proximity: weight this fingerprint by how close price is to
+        # its level. A set => binary 1.0; a map => the per-level proximity weight.
+        prox_w = float(active_levels.get(lt, 1.0)) if is_map else 1.0
+        if prox_w <= 0.0:
+            continue  # too far from the level to count yet
         if samples < FP_MIN_SAMPLES or not has_edge:
             continue
         agrees = (dom == "bullish" or edge > 0) if want_bull else (dom == "bearish" or edge < 0)
         if not agrees:
             continue
-        # Quality of this fingerprint: |edge| reliability scaled by sufficiency.
+        # Quality: |edge| reliability scaled by sufficiency, then graded by proximity.
         suff = _clamp(samples / 150.0)
-        quality = _clamp(abs(edge) * 2.0) * (0.5 + 0.5 * suff)
+        quality = _clamp(abs(edge) * 2.0) * (0.5 + 0.5 * suff) * prox_w
         matched.append({
             "level_type": lt,
             "timeframe": fp.get("timeframe"),
             "edge": round(edge, 4),
             "samples": samples,
             "dominant_direction": dom,
+            "proximity": round(prox_w, 3),
             "quality": round(quality, 4),
         })
 
@@ -228,11 +249,12 @@ def multi_fingerprint_match(
 
     matched.sort(key=lambda m: -m["quality"])
     count = len(matched)
-    # Co-occurrence boost: more agreeing fingerprints → higher confidence,
-    # saturating at FP_FULL_AGREEMENT.
-    count_factor = _clamp(count / FP_FULL_AGREEMENT)
-    mean_quality = sum(m["quality"] for m in matched) / count
-    score = _clamp(mean_quality * (0.6 + 0.4 * count_factor))
+    # #1 — stacking sum: best signal at full weight + diminishing bonus per extra
+    # agreeing fingerprint. Monotonic in confluence; a weak co-signal never dilutes.
+    stacked = 0.0
+    for k, m in enumerate(matched):
+        stacked += (FP_STACK_DECAY ** k) * m["quality"]
+    score = _clamp(stacked)
     return matched, score, count
 
 
@@ -262,11 +284,19 @@ def _trend_of(closes: Sequence[float]) -> str:
     return "neutral"
 
 
+def multi_tf_trend(closes_by_tf: dict) -> dict:
+    """Classify trend on EVERY timeframe so the system never reduces a coin to one
+    regime label. A 1m/5m bull can live inside a 1d/1w bear; this surfaces that.
+    Returns {tf: 'bull'|'bear'|'neutral'|'unknown'}."""
+    return {tf: (_trend_of(cs) if cs else "unknown") for tf, cs in (closes_by_tf or {}).items()}
+
+
 def htf_confluence(
     closes_1h: Sequence[float] | None,
     closes_4h: Sequence[float] | None,
     *,
     direction: str = "long",
+    near_trend: str = "unknown",
 ) -> dict:
     """Return HTF trend agreement + a conviction gate multiplier.
 
@@ -282,8 +312,17 @@ def htf_confluence(
     agree = sum(1 for t in votes if t == want)
     oppose = sum(1 for t in votes if t == against)
 
+    near_with_us = near_trend == want   # entry-timeframe trend is on our side
+    softened = False
     if oppose >= 2:
-        gate, block = HTF_BOTH_AGAINST, True
+        # Both higher timeframes oppose. A regime is not one label across all
+        # timeframes: a short hold can ride a near-term move that runs against the
+        # bigger trend. So if the ENTRY timeframe is with us, don't hard-block —
+        # size down and let it through. Only block when the near term opposes too.
+        if near_with_us:
+            gate, block, softened = HTF_BOTH_AGAINST, False, True
+        else:
+            gate, block = HTF_BOTH_AGAINST, True
     elif oppose == 1 and agree == 0:
         gate, block = HTF_ONE_AGAINST, False
     elif agree >= 2:
@@ -293,10 +332,15 @@ def htf_confluence(
     else:
         gate, block = 1.0, False
 
+    # A near-term trend with us when the higher frames are neutral gives a small lift.
+    if near_with_us and not softened and gate <= 1.0 and agree < 2:
+        gate = min(gate * 1.05, HTF_BOTH_AGREE)
+
     return {
-        "tf_1h": t1, "tf_4h": t4,
+        "tf_1h": t1, "tf_4h": t4, "near": near_trend,
         "agree": agree, "oppose": oppose,
         "gate": round(gate, 3), "block": block,
+        "softened_by_near": softened,
     }
 
 
@@ -344,7 +388,19 @@ def liquidity_weight(zone: dict) -> dict:
 
     # Heavily weight the two things that defined the TRX setup: how many
     # timeframes the level matters on, and how much relative volume it holds.
-    score = _clamp(0.35 * tf_score + 0.30 * vol_rel + 0.20 * sig_rel + 0.15 * dwell)
+    # Classification bonus: major zones (1d/1w/1mo) get a score lift.
+    classification = str(zone.get("classification", "minor")).lower()
+    is_major = classification == "major"
+    class_bonus = 0.10 if is_major else 0.0
+
+    # Reaction sharpness: reward levels with a history of measured reactions.
+    reaction_count = int(zone.get("reaction_count") or 0)
+    reaction_rate = float(zone.get("reaction_rate") or 0.0)
+    import math as _m
+    reaction_bonus = _clamp(0.08 * _m.log1p(reaction_count) * min(reaction_rate, 3.0))
+
+    score = _clamp(0.30 * tf_score + 0.25 * vol_rel + 0.18 * sig_rel + 0.12 * dwell
+                   + class_bonus + 0.15 * reaction_bonus)
     return {
         "score": round(score, 4),
         "tf_count": n_tf,
@@ -353,6 +409,9 @@ def liquidity_weight(zone: dict) -> dict:
         "significance_rel": round(sig_rel, 4),
         "volume_rel": round(vol_rel, 4),
         "dwell": round(dwell, 4),
+        "classification": classification,
+        "reaction_count": reaction_count,
+        "reaction_rate": round(reaction_rate, 3),
     }
 
 
@@ -545,6 +604,7 @@ class ConfluenceEngine:
         candles: Sequence[dict] | None = None,
         closes_1h: Sequence[float] | None = None,
         closes_4h: Sequence[float] | None = None,
+        closes_by_tf: dict | None = None,
         attribution_rows: Sequence[dict] | None = None,
         timeframe: str = "5m",
         direction: str = "long",
@@ -568,17 +628,38 @@ class ConfluenceEngine:
                 stale=True, data_age_s=data_age_s,
             )
 
-        # ---- active level types: what has been touched recently + the zone ----
-        active: set[str] = set()
-        for t in touches[:25]:
-            if t.get("level_type"):
-                active.add(t["level_type"])
-        if zone.get("state") and zone.get("state") not in ("none", None):
-            # zones expose their structural level via level_type or state
-            if zone.get("level_type"):
-                active.add(zone["level_type"])
+        # ---- active levels: proximity-graded map level_type -> weight (0..1) ----
+        # #2: instead of a binary "touched recently" set, weight each active level by
+        # how close current price is to its level_value (1.0 at the level, decaying to
+        # 0 at PROX_ATR_MULT*ATR). This grades "close to a level" and lets a setup count
+        # on the APPROACH (a nearby level_value), not only on an exact touch event.
+        atr_now = float(indicators.get("atr") or 0.0)
+        active: dict[str, float] = {}
 
-        # ---- 1. multi-fingerprint matching ----
+        def _prox_weight(level_value: float) -> float:
+            if level_value <= 0 or current_price <= 0:
+                return 1.0  # no usable level value — fall back to binary "present"
+            dist = abs(current_price - level_value)
+            if atr_now > 0:
+                return _clamp(1.0 - dist / (PROX_ATR_MULT * atr_now))
+            # ATR unavailable: 0.5% band, graded linearly inside it
+            band = current_price * 0.005
+            return _clamp(1.0 - dist / band) if band > 0 else 1.0
+
+        for t in touches[:40]:
+            lt = t.get("level_type")
+            if not lt:
+                continue
+            w = _prox_weight(float(t.get("level_value") or 0.0))
+            if w > active.get(lt, 0.0):   # keep the closest occurrence per level_type
+                active[lt] = w
+        if zone.get("state") and zone.get("state") not in ("none", None) and zone.get("level_type"):
+            zlt = zone["level_type"]
+            zw = _prox_weight(float(zone.get("level_price") or zone.get("level_value") or 0.0))
+            if zw > active.get(zlt, 0.0):
+                active[zlt] = zw
+
+        # ---- 1. multi-fingerprint matching (stacking sum + proximity grading) ----
         matched, fp_score, agree_count = multi_fingerprint_match(
             fingerprints, active, direction=direction
         )
@@ -620,11 +701,18 @@ class ConfluenceEngine:
         else:
             base = 0.0
 
-        # ---- 5. HTF gate ----
-        htf = htf_confluence(closes_1h, closes_4h, direction=direction)
+        # ---- 5. HTF gate (timeframe-aware: regime is per-timeframe, not one label) ----
+        tf_trends = multi_tf_trend(closes_by_tf) if closes_by_tf else {}
+        # Near-term trend = the entry timeframe's trend (the horizon a short hold
+        # actually rides). Lets a 1m/5m bull through a 1d/1w bear, sized down.
+        near_trend = tf_trends.get(timeframe) or tf_trends.get("5m") or tf_trends.get("1m") or "unknown"
+        htf = htf_confluence(closes_1h, closes_4h, direction=direction, near_trend=near_trend)
+        htf["tf_trends"] = tf_trends
         gate = htf["gate"]
         if htf["block"]:
             reasons.append(f"HTF blocks long (1h={htf['tf_1h']}, 4h={htf['tf_4h']})")
+        elif htf.get("softened_by_near"):
+            reasons.append(f"HTF bearish but {timeframe} bull — short hold, sized down")
         elif gate > 1.0:
             reasons.append(f"HTF agrees (1h={htf['tf_1h']}, 4h={htf['tf_4h']})")
         elif gate < 1.0:

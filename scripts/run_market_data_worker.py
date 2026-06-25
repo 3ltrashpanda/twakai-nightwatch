@@ -95,13 +95,29 @@ def symbol_to_pair(symbol: str) -> str:
     return symbol
 
 
+# Share the weight-aware Binance.US rate limiter so startup seeding cannot trip the
+# IP-wide REQUEST_WEIGHT budget (429 → 418 ban would kill the whole feed).
+from control_plane.token_worker import _BinanceRateLimiter  # noqa: E402
+_RATE = _BinanceRateLimiter()
+
+
 def rest_klines(pair: str, timeframe: str, limit: int = 500) -> list[dict]:
+    import urllib.error
     symbol = pair_to_symbol(pair)
     tf = TF_MAP.get(timeframe, timeframe)
     url = f"{BINANCE_REST}?symbol={symbol}&interval={tf}&limit={limit}"
+    weight = 1 if limit <= 100 else 2 if limit <= 500 else 5 if limit <= 1000 else 10
     try:
+        _RATE.acquire(weight)
         with urllib.request.urlopen(url, timeout=15) as resp:  # noqa: S310
+            _RATE.observe(resp.headers.get("X-MBX-USED-WEIGHT-1M"))
             data = json.loads(resp.read())
+    except urllib.error.HTTPError as exc:
+        if exc.code in (418, 429):
+            _RATE.observe(exc.headers.get("X-MBX-USED-WEIGHT-1M"), status=exc.code,
+                          retry_after=exc.headers.get("Retry-After"))
+        log.warning("REST fetch failed for %s %s: HTTP %s", pair, timeframe, exc.code)
+        return []
     except Exception as exc:
         log.warning("REST fetch failed for %s %s: %s", pair, timeframe, exc)
         return []

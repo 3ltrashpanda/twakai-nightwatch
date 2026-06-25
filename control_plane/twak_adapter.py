@@ -101,6 +101,25 @@ class TwakAdapter:
             return {"error": str(exc), "chain": chain, "available": "0", "total": "0",
                     "totalUsd": 0, "tokens": [], "retrieved_at": int(time.time())}
 
+    def token_balance(self, owner_address: str, token_address: str,
+                      chain: str = "bsc") -> "float | None":
+        """Exact on-chain balance of ONE ERC-20 by contract — reliable for selling.
+
+        `wallet balance` only enumerates tokens it already tracks (it silently omits
+        held BEP-20s like TRX/FET), so a sell sized off that list abandons real holdings.
+        A direct per-contract read is authoritative. Returns the float balance, or None
+        when the lookup fails (caller must not treat None as "zero held").
+        """
+        try:
+            d = _run_twak("balance", "--address", owner_address, "--chain", chain,
+                          "--token", token_address, "--json")
+            v = d.get("balance")
+            if v is None:
+                v = d.get("available")
+            return float(v) if v is not None else None
+        except Exception:
+            return None
+
     def compete_status(self) -> dict:
         """Return competition registration and qualification status."""
         try:

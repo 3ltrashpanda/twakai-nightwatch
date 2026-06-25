@@ -1035,7 +1035,7 @@ class TradingLab:
         mark_price = float(payload.get("mark_price", entry_price))
         notional = float(payload.get("notional_usd", 0.0))
         quantity = float(payload.get("quantity", 0.0))
-        if pair not in set(self.pairs()):
+        if pair not in set(self.pairs()) and not self._competition_pair_allowed(pair):
             raise ValueError("unknown or unavailable pair")
         if strategy not in {row["name"] for row in self.strategies()}:
             raise ValueError("unknown strategy")
@@ -2390,21 +2390,34 @@ class TradingLab:
 
         Raises RuntimeError if the database is unreachable — callers should
         surface this to the UI rather than silently swallowing it.
+
+        Includes a short bounded retry (3 attempts, 0.5 s backoff) so that a
+        transient "connection refused" immediately after a service restart does
+        not burn a signal as 'error'.  The total wait is at most ~1.5 s, which
+        is negligible relative to the 2-minute watchdog cadence.
         """
-        try:
+        import time as _time
+        _attempts = 3
+        _backoff  = 0.5
+        last_exc: Exception | None = None
+        for _attempt in range(_attempts):
             try:
-                import psycopg
-                conn = psycopg.connect(self._live_db_url)
-            except ImportError:
-                import psycopg2
-                conn = psycopg2.connect(self._live_db_url)
-            conn.autocommit = False
-            return conn
-        except Exception as exc:
-            raise RuntimeError(
-                f"Cannot connect to live-trades database: {exc}. "
-                "Start the live-db container: docker compose --profile live up -d live-db"
-            ) from exc
+                try:
+                    import psycopg
+                    conn = psycopg.connect(self._live_db_url)
+                except ImportError:
+                    import psycopg2
+                    conn = psycopg2.connect(self._live_db_url)
+                conn.autocommit = False
+                return conn
+            except Exception as exc:
+                last_exc = exc
+                if _attempt < _attempts - 1:
+                    _time.sleep(_backoff)
+        raise RuntimeError(
+            f"Cannot connect to live-trades database: {last_exc}. "
+            "Start the live-db container: docker compose --profile live up -d live-db"
+        ) from last_exc
 
     def _live_dict_cursor(self, conn):
         """Return a dict-row cursor for either psycopg3 or psycopg2."""
@@ -2677,6 +2690,99 @@ class TradingLab:
         from control_plane.x402_voi import X402VoiGate
         return X402VoiGate(self.x402_journal_path)
 
+    def _x402_fetch_intel(self, pair: str, *, budget_usd: float = 0.03) -> dict:
+        """Fetch paid market intelligence for a pair via x402 micropayment.
+
+        Calls configured x402_intel_endpoints from live_auto_signal config.
+        Returns a dict with keys: sentiment, score, narrative, source, cost_usd.
+        Returns {} on failure, misconfiguration, or budget exhaustion.
+
+        The endpoint URL may contain {symbol} which is replaced with e.g. "ADA".
+        Response is expected to be JSON with at minimum:
+            {"sentiment": "bullish|neutral|bearish", "score": 0.0-1.0,
+             "narrative": "...", "source": "..."}
+        """
+        import subprocess as _sp
+        cfg = self._live_auto_signal_config()
+        endpoints = cfg.get("x402_intel_endpoints") or []
+        if not endpoints:
+            return {}
+
+        daily_cap = float(cfg.get("x402_intel_daily_cap_usd", 0.50))
+        gate = self._x402_gate()
+        daily_spent = sum(
+            float(r.get("quoted_cost_usd", 0))
+            for r in gate.today_purchases()
+            if r.get("approved") and r.get("provider", "").startswith("x402_intel")
+        )
+        if daily_spent >= daily_cap:
+            return {"skip": f"intel_daily_cap:{daily_spent:.3f}/{daily_cap:.2f}"}
+
+        symbol = pair.split("/")[0].upper()
+        remaining = daily_cap - daily_spent
+
+        for ep in endpoints:
+            url = str(ep.get("url", "")).format(symbol=symbol, pair=pair)
+            if not url.startswith("https://"):
+                continue
+            ep_max_usd = min(float(ep.get("max_payment_usdc", budget_usd)), budget_usd, remaining)
+            if ep_max_usd <= 0:
+                continue
+            # USDC has 6 decimal places; atomic = usd * 1_000_000
+            max_atomic = str(int(ep_max_usd * 1_000_000))
+            provider = str(ep.get("provider", "x402_intel"))
+            try:
+                proc = _sp.run(
+                    ["twak", "x402", "request", url,
+                     "--max-payment", max_atomic,
+                     "--yes", "--json",
+                     "--prefer-network", "bsc"],
+                    capture_output=True, text=True, timeout=45,
+                )
+                if proc.returncode != 0:
+                    continue
+                data = json.loads(proc.stdout or "{}")
+                if data.get("error") or data.get("errorCode"):
+                    continue
+                cost = float(data.get("_payment_amount_usd", ep_max_usd))
+                gate.record_purchase_attempt(
+                    decision_id=f"intel_{symbol}_{int(time.time())}",
+                    provider=f"x402_intel:{provider}",
+                    endpoint=url,
+                    expected_payee=str(ep.get("payee", "")),
+                    actual_payee=str(data.get("_payee", "")),
+                    quoted_cost_usd=cost,
+                    approved=True,
+                    rejection_reason="",
+                    pre_score=0.0,
+                )
+                intel = {
+                    "sentiment": str(data.get("sentiment", "neutral")).lower(),
+                    "score": float(data.get("score", 0.5)),
+                    "narrative": str(data.get("narrative", "")),
+                    "source": provider,
+                    "cost_usd": cost,
+                    "raw": data,
+                }
+                return intel
+            except Exception:
+                continue
+        return {}
+
+    def _x402_quote_intel(self, url: str) -> dict:
+        """Quote an x402 intel endpoint (read-only, no payment). Returns the quote JSON."""
+        import subprocess as _sp
+        if not url.startswith("https://"):
+            return {"error": "https_required"}
+        try:
+            proc = _sp.run(
+                ["twak", "x402", "quote", url, "--json"],
+                capture_output=True, text=True, timeout=20,
+            )
+            return json.loads(proc.stdout or "{}")
+        except Exception as exc:
+            return {"error": str(exc)}
+
     def create_decision_passport(self, payload: dict) -> dict:
         mode = str(payload.get("mode", "paper"))
         pair = str(payload.get("pair", "")).strip().upper()
@@ -2692,6 +2798,10 @@ class TradingLab:
             fingerprint_match=payload.get("fingerprint_match") or {},
             strategy_votes=payload.get("strategy_votes") or [],
             market_inputs=payload.get("market_inputs") or [],
+            risk_status=str(payload.get("risk_status", "pending")),
+            twak_status=str(payload.get("twak_status", "pending")),
+            bsc_status=str(payload.get("bsc_status", "pending")),
+            pnl_status=str(payload.get("pnl_status", "open")),
         )
 
     def update_decision_passport(self, decision_id: str, patches: dict) -> dict:
@@ -2966,6 +3076,18 @@ class TradingLab:
             return cache[0] if cache else {"tokens": [], "loading": True, "stale": True}
         try:
             data = self._wallet_portfolio_uncached()
+            # Merge CROSS-CHAIN holdings (BTC on Bitcoin, etc.) so the wallet view
+            # and the treasury reserve see the full picture, not just BSC tokens.
+            try:
+                xc = self._crosschain_balances()
+                if xc:
+                    toks = data.setdefault("tokens", [])
+                    have = {str(t.get("symbol", "")).upper() for t in toks}
+                    for t in xc:
+                        if str(t.get("symbol", "")).upper() not in have:
+                            toks.append(t)
+            except Exception:
+                pass
             # A transient twak/BSC-RPC failure returns an all-zero balance even
             # though funds are on-chain. Don't blank a previously-good wallet —
             # keep serving the last good snapshot (flagged stale) and retry.
@@ -3550,6 +3672,22 @@ class TradingLab:
     _DISPATCH_INTERVAL = 5  # seconds between polls
 
     def _start_signal_dispatcher(self) -> None:
+        # Only ONE process may run the dispatcher + live stop-checker. Both the
+        # host night-watch service AND the containerised trading-lab-workers
+        # instantiate TradingLab, so without this gate there were TWO dispatchers:
+        # night-watch (host) reaching live-db at 127.0.0.1:5434 fine, and the
+        # container — where 127.0.0.1 is the CONTAINER's own loopback, so every
+        # live-db call failed ("connection refused") and burned signals as 'error',
+        # while also racing night-watch on pending_signals + double-running the live
+        # stop-checker. The container sets TWAKAI_SIGNAL_DISPATCH=0 so night-watch is
+        # the sole authoritative dispatcher. Default ON so the host keeps dispatching.
+        _flag = os.environ.get("TWAKAI_SIGNAL_DISPATCH", "1").strip().lower()
+        if _flag in ("0", "false", "no", "off"):
+            import logging as _log
+            _log.getLogger(__name__).warning(
+                "signal dispatcher DISABLED in this process (TWAKAI_SIGNAL_DISPATCH=%s) "
+                "— not the authoritative dispatcher", _flag)
+            return
         t = threading.Thread(target=self._signal_dispatch_loop, daemon=True, name="signal-dispatcher")
         t.start()
 
@@ -3581,11 +3719,23 @@ class TradingLab:
                     self.expire_stale_pending_live(max_age_s=1800)
             except Exception:
                 pass
+            # Treasury: rotate idle reserve into gainers (self-throttled to 30 min).
+            try:
+                self._treasury_rotate()
+            except Exception:
+                pass
 
     def _check_paper_stops(self) -> None:
         """Close paper positions that have hit stop or take-profit prices."""
         positions = self._paper_positions()
         changed = False
+
+        # Time-exit (paper A/B): walk_forward_entry_validation.py shows the +EV window is
+        # a SHORT ~1h hold — holding many hours decays the edge. When time_exit_s is set we
+        # close any position that has neither stopped nor hit TP by that age (taking whatever
+        # the market gives), instead of letting it bleed for hours. 0 = disabled (live-like).
+        _pcfg = self._paper_auto_signal_config()
+        time_exit_s = int(_pcfg.get("time_exit_s", 0) or 0)
 
         for pos in positions:
             if pos.get("status") != "open":
@@ -3634,6 +3784,10 @@ class TradingLab:
             elif (tp is not None and not override.get("no_take_profit")
                   and current >= float(tp)):
                 exit_reason = "take_profit"
+            elif time_exit_s > 0:
+                _age = int(time.time()) - int(pos.get("opened_at") or 0)
+                if _age >= time_exit_s:
+                    exit_reason = "time_exit"
 
             if exit_reason:
                 entry = float(pos.get("fill_price") or pos.get("entry_price", current))
@@ -3763,7 +3917,9 @@ class TradingLab:
             # update; the actual sell only fires when the trail is later breached).
             # This is what lets a no-TP position "keep following the trade up".
             entry = float(p.get("fill_price") or 0.0)
-            trail_after = float(self._json_field(p.get("risk_plan")).get("trail_stop_after_profit_pct", 0) or 0)
+            _rp = self._json_field(p.get("risk_plan"))
+            _cfg_trail = float(self._live_auto_signal_config().get("trail_after_profit_pct", 0) or 0)
+            trail_after = float(_rp.get("trail_stop_after_profit_pct", _cfg_trail) or 0)
             if entry > 0 and trail_after > 0 and current > entry * (1 + trail_after / 100.0):
                 new_stop = current * (1.0 - trail_after / 100.0)
                 if stop is None or new_stop > float(stop):
@@ -3799,6 +3955,39 @@ class TradingLab:
                 # Sell failed — leave the position OPEN and retry next tick.
                 import logging as _log
                 _log.getLogger(__name__).error("LIVE exit failed %s: %s", pair, exc)
+
+    def _scale_in_position(self, pos: dict, current: float, reason: str) -> bool:
+        """Signal-driven add to an open paper position (the risk-manager response to a
+        strong fresh signal on a pair we already hold). Averages in, persists, events.
+        Returns True if it added."""
+        rp = pos.get("risk_plan") or {}
+        if isinstance(rp, str):
+            rp = self._json_field(rp)
+        qty = float(pos.get("quantity") or 0.0)
+        entry = float(pos.get("fill_price") or pos.get("entry_price") or 0.0)
+        if qty <= 0 or entry <= 0 or current <= 0:
+            return False
+        add_qty = qty * float(rp.get("add_fraction", 0.5))
+        if add_qty <= 0:
+            return False
+        new_qty = qty + add_qty
+        new_entry = (entry * qty + current * add_qty) / new_qty
+        positions = self._paper_positions()
+        for p in positions:
+            if p.get("position_id") == pos.get("position_id") and p.get("status") == "open":
+                p["quantity"] = round(new_qty, 10)
+                p["fill_price"] = round(new_entry, 8)
+                p["entry_price"] = round(new_entry, 8)
+                p["notional_usd"] = round(float(p.get("notional_usd", 0.0)) + add_qty * current, 4)
+                p["adds_done"] = int(p.get("adds_done", 0)) + 1
+                p["last_add_price"] = current
+                p["updated_at"] = int(time.time())
+                self._write_paper_positions(positions)
+                self._append_paper_event("paper_scale_in", {
+                    "position_id": p.get("position_id"), "pair": p.get("pair"),
+                    "reason": reason, "add_price": current, "adds_done": p["adds_done"]})
+                return True
+        return False
 
     def _maybe_scale_in(self, pos: dict, current: float) -> bool:
         """Average into an open position on a pullback toward support — useful when
@@ -3852,6 +4041,30 @@ class TradingLab:
     # Per-position last Claude-management timestamp (throttle the agent calls).
     _claude_manage_at: dict = {}
     _CLAUDE_MANAGE_INTERVAL = 600   # ask the agent at most once per 10 min/position
+    _EXIT_MIN_HOLD_S = 1800         # don't honor a discretionary agent exit < 30 min old
+                                    # (hard stop_loss still fires) — kills the panic-cut bleed
+
+    def _should_structural_exit(self, pos: dict, current_price: float) -> bool:
+        """Softened structural-exit policy (operator: don't close a negative that may
+        recover). Hold a position through a single bearish signal while it is young or in
+        a recoverable shallow drawdown — the hard stop_loss still guards the downside.
+        Cut only when it is past min-hold AND drawdown is beyond the 'not recovering'
+        threshold (structural_exit_dd_pct). Winners are never structural-exited (let them
+        run; TP / trailing stop handle the upside).
+        """
+        try:
+            entry = float(pos.get("fill_price") or pos.get("entry_price") or 0.0)
+            opened = int(pos.get("opened_at") or 0)
+        except (TypeError, ValueError):
+            return True
+        if entry <= 0 or current_price <= 0:
+            return True  # can't assess — fall back to exiting (safe)
+        age = int(time.time()) - opened if opened else self._EXIT_MIN_HOLD_S
+        if age < self._EXIT_MIN_HOLD_S:
+            return False  # too young — give the thesis time
+        unreal_pct = (current_price - entry) / entry * 100.0
+        dd_floor = float(self._live_auto_signal_config().get("structural_exit_dd_pct", 6.0))
+        return unreal_pct <= -dd_floor   # hold winners + shallow dips; cut deep losers
 
     def _claude_manage(self, pos: dict, current: float) -> bool:
         """#2 — let the Claude management agent decide an action for an open
@@ -3908,6 +4121,20 @@ class TradingLab:
                 pos["realized_pnl_usd"] = round(float(pos.get("realized_pnl_usd", 0)) + (current - entry) * sell, 4)
                 pos["partial_taken"] = True; changed = True
         elif act == "exit":
+            # Exit min-hold guard: the agent's biggest historical bleed is panic-cutting
+            # young positions before the thesis can play out (claude_exit churn). Below the
+            # min-hold age we DON'T honor a discretionary exit — the hard stop_loss path
+            # still protects capital, but we stop bailing on noise. A real breakdown will
+            # hit the stop; everything else gets the time it was sized for.
+            opened_at = int(pos.get("opened_at") or 0)
+            age_s = int(now) - opened_at if opened_at else self._EXIT_MIN_HOLD_S
+            if age_s < self._EXIT_MIN_HOLD_S:
+                self._append_paper_event("paper_exit_held", {
+                    "position_id": pid, "age_s": age_s,
+                    "min_hold_s": self._EXIT_MIN_HOLD_S,
+                    "reasoning": decision.get("reasoning", ""),
+                })
+                return changed  # keep any stop tighten already applied; ignore the exit
             pos["_claude_exit"] = True  # signal the loop to close
             changed = True
         if changed:
@@ -4013,6 +4240,20 @@ class TradingLab:
             except Exception as exc:
                 mode   = "error"
                 result = str(exc)[:200]
+
+            # Soft-skip: if the live-db was transiently unavailable and paper
+            # also did not open (disabled or itself skipped), leave the signal
+            # undispatched so it is retried on the next watchdog pass.  We only
+            # do this when live was the SOLE blocker — if paper already opened
+            # we still commit the record normally (p_opened is authoritative).
+            _live_db_transient = (
+                live_result is not None
+                and str(live_result).startswith("skip:live_db_error")
+            )
+            _paper_opened = paper_result is not None and str(paper_result).startswith("opened:")
+            if _live_db_transient and not _paper_opened and mode not in ("paper", "both", "exit"):
+                # Leave dispatched=0; the signal will be picked up next cycle.
+                continue
 
             # Observe-only health verdict for the coin (stored, not gating).
             try:
@@ -4205,6 +4446,13 @@ class TradingLab:
         except Exception:
             pass
 
+        # Event-quality check runs unconditionally — pure string match, no I/O.
+        # Must be set BEFORE the confluence try block so bearish events are
+        # always blocked even when ConfluenceEngine throws.
+        _eq = self._event_quality_adjust(level_type)
+        state["_event_block"] = _eq["block"]
+        state["_event_quality_why"] = _eq["why"]
+
         # --- Confluence stacking: blend zone + co-occurring fingerprints +
         #     candlestick + HTF + liquidity into one conviction, with data-driven
         #     exits and a fluke-guarded learning multiplier. Surfaced to the AI
@@ -4215,6 +4463,18 @@ class TradingLab:
             closes_1h, closes_4h = self._htf_closes(pair)
             c5 = self._sqlite_candles(pair, "5m", limit=1)
             data_age_s = int(time.time() - c5[-1]["ts"]) if c5 else None
+            # Trend on every timeframe — a regime is NOT one label per coin. A 1m/5m
+            # bull can ride inside a 1d/1w bear, so a short hold should not be hard
+            # blocked by the higher trend (the gate sizes it down instead).
+            closes_by_tf = {}
+            for _tf in ("1m", "5m", "1h", "1d", "1w"):
+                _rows = self._sqlite_candles(pair, _tf, limit=120)
+                if _rows:
+                    closes_by_tf[_tf] = [r["close"] for r in _rows]
+            if closes_1h:
+                closes_by_tf["1h"] = list(closes_1h)
+            if closes_4h:
+                closes_by_tf["4h"] = list(closes_4h)
             confl = ConfluenceEngine().evaluate(
                 pair=pair,
                 current_price=float(state.get("current_price") or 0.0),
@@ -4225,11 +4485,27 @@ class TradingLab:
                 candles=self._recent_candles(pair),
                 closes_1h=closes_1h,
                 closes_4h=closes_4h,
+                closes_by_tf=closes_by_tf,
                 attribution_rows=self.paper_attribution(pair=pair, limit=300).get("trades", []),
                 timeframe=timeframe,
                 data_age_s=data_age_s,
             )
             state["confluence"] = confl.to_dict()
+            # Strategy conviction adjustments: proven edge + pair focus + golden
+            # pocket + stacked dip. Lifts the setups the data shows win so they
+            # convert to trades instead of being scored and skipped.
+            _ev = str(sig.get("event_type") or sig.get("level_type") or "")
+            _adj = self._strategy_conviction(pair, timeframe, _ev)
+            if _adj["total"] != 0 and state["confluence"]:
+                _base = float(state["confluence"].get("conviction") or 0.0)
+                state["confluence"]["conviction"] = round(min(1.0, max(0.0, _base + _adj["total"])), 4)
+                state["confluence"].update(_adj)
+            # Apply event-quality conviction adjustment to confluence (delta from the
+            # check above; _event_block / _event_quality_why already set before try).
+            if _eq["delta"] != 0 and state["confluence"]:
+                _b = float(state["confluence"].get("conviction") or 0.0)
+                state["confluence"]["conviction"] = round(min(1.0, max(0.0, _b + _eq["delta"])), 4)
+                state["confluence"]["event_quality"] = _eq["why"]
         except Exception:
             state["confluence"] = None
 
@@ -4253,6 +4529,55 @@ class TradingLab:
 
         if signal_direction in {"short", "bearish", "sell"}:
             shared_skip = f"spot_long_only:{pair}:{signal_direction}"
+        elif state.get("_event_block"):
+            # Bearish / proven-negative event: cannot long it. BUT if we already hold
+            # this pair, treat the signal as an EXIT warning — close the position and
+            # wait for the pullback to re-enter.
+            _is_bearish = any(
+                tok in str(level_type or "").lower()
+                for tok in self._BEARISH_LONG_EVENTS
+            )
+            if _is_bearish:
+                _exit_result = None
+                _px = float(state.get("current_price") or 0.0)
+                # Paper exit (softened — see _should_structural_exit)
+                _paper_open = [p for p in self._paper_positions()
+                               if p.get("pair") == pair and p.get("status") == "open"]
+                for _ph in _paper_open:
+                    if not self._should_structural_exit(_ph, _px):
+                        continue
+                    try:
+                        self.remove_paper_position(
+                            _ph.get("position_id"),
+                            reason=f"bearish_exit_signal:{level_type}",
+                        )
+                        _exit_result = f"exit_paper:{pair}:price{_px:.6g}"
+                    except Exception:
+                        pass
+                # Live exit — guard against a transient live-db outage so a
+                # bearish signal never propagates a RuntimeError into the outer
+                # dispatch try/except and burns the signal as mode='error'.
+                try:
+                    _all_live = self._live_positions()
+                except Exception:
+                    _all_live = []
+                _live_open = [p for p in _all_live
+                              if p.get("pair") == pair and p.get("status") == "open"]
+                for _lp in _live_open:
+                    if not self._should_structural_exit(_lp, _px):
+                        continue
+                    try:
+                        self.close_live_position(
+                            _lp.get("position_id"), _px,
+                            reason=f"bearish_exit_signal:{level_type}",
+                        )
+                        _exit_result = f"exit_live:{pair}:price{_px:.6g}"
+                    except Exception:
+                        pass
+                if _exit_result:
+                    return {"mode": "exit", "result": _exit_result,
+                            "paper_result": f"exited:{pair}", "live_result": f"exited:{pair}"}
+            shared_skip = f"bearish_signal:{level_type}"
         elif fingerprint_data:
             fp_samples   = int(fingerprint_data.get("samples", 0))
             fp_edge      = abs(float(fingerprint_data.get("edge", 0.0)))
@@ -4262,6 +4587,17 @@ class TradingLab:
                 shared_skip = (
                     f"proven_noise:{pair}:{level_type}"
                     f":score={fp_composite:.4f}<{_noise_floor:.4f}:samples={fp_samples}"
+                )
+            elif fp_edge < 0.15 and not zone_confirmed and not self._daily_min_mode():
+                # Weak-edge block (operator-approved 2026-06-23). Quant review of 341
+                # closed paper trades: fingerprint_edge<0.15 is the WORST bucket — ~15%
+                # win rate and 62% of ALL net losses. We only trade where there is a
+                # real measured edge. Exemptions: a CONFIRMED zone is a separate edge
+                # source (not fingerprint-driven), and the daily-min compliance window
+                # is never blocked so the required ≥1 trade/day still fires.
+                shared_skip = (
+                    f"low_edge_block:{pair}:{level_type}"
+                    f":edge={fp_edge:.3f}<0.15:samples={fp_samples}"
                 )
             else:
                 if trend_regime == "bear":
@@ -4280,12 +4616,131 @@ class TradingLab:
             lr = f"skip:{shared_skip}"
             return {"mode": "skipped", "result": shared_skip, "paper_result": pr, "live_result": lr}
 
+        # Magnet reaction levels: feed the AI the nearest high-importance levels and
+        # flag a long that is about to run straight into a ceiling magnet (wait for
+        # the reaction at the level instead of buying into it).
+        try:
+            _px = float(state.get("current_price") or 0.0)
+            mctx = self._magnet_context(pair, _px)
+            if mctx:
+                state["magnets"] = mctx
+                if mctx.get("approaching_ceiling_magnet"):
+                    caution_flags.append(
+                        f"approaching_magnet_{mctx['approaching_ceiling_magnet']}_wait_for_reaction")
+            # Trend channels across timeframes: buy the lower rail of an up channel,
+            # be cautious at the upper rail, and wait for the retest on a breakout.
+            # Momentum as signal + confirmation: gaining confirms a long, a hard
+            # fall warns that a long is fighting the move.
+            mom = self._pair_momentum(pair)
+            if mom:
+                state["momentum"] = mom
+                if mom.get("gaining"):
+                    caution_flags.append(f"momentum_gaining_6h{mom['chg_6h']}pct_confirms")
+                elif mom.get("falling"):
+                    caution_flags.append(f"momentum_falling_6h{mom['chg_6h']}pct_counter_trend")
+            # Precise swing-pivot trendlines (LINK rides these): buy a well-respected
+            # rising support, caution at a respected resistance line.
+            tctx = self._trendline_context(pair, _px)
+            if tctx:
+                state["trendline"] = tctx
+                caution_flags.append(f"trendline_{tctx['signal']}_{tctx['timeframe']}")
+                _td = float(tctx.get("conviction_delta") or 0.0)
+                _tc = state.get("confluence")
+                if _tc and _td:
+                    _tc["conviction"] = round(min(1.0, max(0.0,
+                        float(_tc.get("conviction") or 0.0) + _td)), 4)
+                    _tc["trendline_adjust"] = _td
+            cctx = self._channel_context(pair, _px)
+            if cctx:
+                state["channel"] = cctx
+                delta = float(cctx.get("conviction_delta") or 0.0)
+                # RSI confirmation on the range scalp: only a real scalp if OVERSOLD
+                # at the range bottom (oversold AND turning), not a mid-range drift.
+                if cctx["signal"] == "range_scalp_buy":
+                    _rsi = float((indicators or {}).get("rsi") or 50.0)
+                    if _rsi <= 35:
+                        delta = 0.10; cctx["rsi_confirm"] = f"oversold_{_rsi:.0f}"
+                    elif _rsi <= 45:
+                        delta = 0.06; cctx["rsi_confirm"] = f"soft_{_rsi:.0f}"
+                    else:
+                        delta = 0.0; cctx["rsi_confirm"] = f"not_oversold_{_rsi:.0f}_skip"
+                caution_flags.append(f"channel_{cctx['signal']}_{cctx['timeframe']}")
+                confl = state.get("confluence")
+                if confl and delta:
+                    confl["conviction"] = round(min(1.0, max(0.0,
+                        float(confl.get("conviction") or 0.0) + delta)), 4)
+                    confl["channel_adjust"] = delta
+            # LIQUIDITY SWEEP (spring): a fresh stop-run below support that reclaimed
+            # is a high-conviction bullish reversal — strong boost + flag.
+            sweep = self._liquidity_sweep(pair)
+            if sweep:
+                state["liquidity_sweep"] = sweep
+                caution_flags.append(
+                    f"liquidity_sweep_reclaim_{sweep['timeframe']}_pen{sweep['penetration_pct']}pct")
+                confl = state.get("confluence")
+                if confl:
+                    confl["conviction"] = round(min(1.0,
+                        float(confl.get("conviction") or 0.0) + 0.12), 4)
+                    confl["sweep_boost"] = 0.12
+            # VOLUME CLIMAX + VWAP REVERSION: capitulation-on-volume and mean-reversion
+            # back through VWAP both confirm a bounce — moderate boosts.
+            rc = self._reversal_confirms(pair)
+            confl = state.get("confluence")
+            if rc.get("volume_climax"):
+                state["volume_climax"] = rc["volume_climax"]
+                caution_flags.append(f"volume_climax_{rc['volume_climax']['vol_x']}x_confirms")
+                if confl:
+                    confl["conviction"] = round(min(1.0,
+                        float(confl.get("conviction") or 0.0) + 0.08), 4)
+                    confl["volume_climax_boost"] = 0.08
+            if rc.get("vwap_reversion"):
+                state["vwap_reversion"] = rc["vwap_reversion"]
+                caution_flags.append(f"vwap_reclaim_{rc['vwap_reversion']['timeframe']}_confirms")
+                if confl:
+                    confl["conviction"] = round(min(1.0,
+                        float(confl.get("conviction") or 0.0) + 0.06), 4)
+                    confl["vwap_boost"] = 0.06
+            # COST PRIORITY: with a small account, cheaper coins give finer position
+            # sizing and more %-range to scalp. Modest boost (the slippage/fee guard
+            # already protects against illiquid micro-caps).
+            _cpx = float(state.get("current_price") or 0.0)
+            if _cpx > 0 and confl:
+                cp = 0.05 if _cpx < 0.10 else (0.03 if _cpx < 1.0 else 0.0)
+                if cp:
+                    confl["conviction"] = round(min(1.0,
+                        float(confl.get("conviction") or 0.0) + cp), 4)
+                    confl["cost_priority_boost"] = cp
+        except Exception:
+            pass
+
         # Hand the cautions to the router so the AI can weigh them against live price action.
         state["caution_flags"] = caution_flags
         # Expose the raw event type so the rule fallback can apply named structural
         # rules (prior-day/week breaks, equal H/L, round numbers, order blocks) for
         # events that have no statistical fingerprint yet.
         state["event_type"] = level_type
+
+        # --- x402 market intel: paid real-time sentiment, injected into router state ---
+        # Only fetch when a daily_analysis report exists with x402 data for this pair,
+        # OR when the signal is high-interest (zone event + decent fingerprint).
+        # Per-call budget is small ($0.01) so it only fires for meaningful setups.
+        try:
+            _da_path = self.agent_dir / "daily_analysis.json"
+            _da = json.loads(_da_path.read_text()) if _da_path.exists() else {}
+            _da_intel = next(
+                (r.get("x402_intel") for r in _da.get("ranked", []) if r.get("pair") == pair),
+                None,
+            )
+            if _da_intel:
+                # Reuse today's daily-analysis intel — no extra payment needed
+                state["x402_intel"] = _da_intel
+            elif zone_confirmed and fingerprint_data and float(fingerprint_data.get("composite", 0)) > 0.4:
+                # High-quality signal: pay for fresh intel (small per-call budget)
+                _fresh = self._x402_fetch_intel(pair, budget_usd=0.01)
+                if _fresh and not _fresh.get("skip"):
+                    state["x402_intel"] = _fresh
+        except Exception:
+            pass
 
         # --- x402 VoI gate: evaluate whether to pay for the AI routing call ---
         # This gates the AI inference as a paid data purchase.  If the signal
@@ -4351,6 +4806,38 @@ class TradingLab:
         strat = decision.selected_strategy or "ai_router"
         ai_skip_reason = f"ai_router:{decision.route_action}:strat={strat}:{','.join(decision.reason_codes[:1])}"
 
+        # Decision passport — the audit trail for THIS routing decision.
+        # risk_status / twak_status / bsc_status are updated immediately from the
+        # route_action so they never read as "pending" after the decision is made.
+        try:
+            _confl = state.get("confluence") or {}
+            _engine = next((rc.split(":", 1)[1] for rc in decision.reason_codes
+                            if rc.startswith("engine:")), "rule")
+            _armed = bool(self._live_auto_signal_config().get("live_broadcast_armed"))
+            _is_enter = str(decision.route_action or "").lower() in ("enter", "trade")
+            self.create_decision_passport({
+                "mode": "live" if _armed else "paper",
+                "pair": pair, "chain": "bsc",
+                "route_action": decision.route_action,
+                "route_reason": "; ".join(decision.reason_codes[:4]),
+                # Resolve statuses immediately — no more stuck "pending" in the UI.
+                "risk_status": "approved" if _is_enter else "declined",
+                "twak_status": ("queued" if (_armed and _is_enter) else
+                                "paper_only" if _is_enter else "not_needed"),
+                "bsc_status": ("pending" if (_armed and _is_enter) else
+                               "paper_only" if _is_enter else "not_needed"),
+                "market_inputs": [
+                    f"engine={_engine}", f"confidence={decision.final_score:.2f}",
+                    f"conviction={_confl.get('conviction')}",
+                    f"momentum_6h={(state.get('momentum') or {}).get('chg_6h')}%",
+                    f"channel={(state.get('channel') or {}).get('signal', 'none')}",
+                    f"trendline={(state.get('trendline') or {}).get('signal', 'none')}",
+                    f"sweep={'yes' if state.get('liquidity_sweep') else 'no'}",
+                ] + (state.get("caution_flags") or [])[:5],
+            })
+        except Exception:
+            pass
+
         # --- Paper stack dispatch ---
         if paper_disabled:
             paper_result = "skip:disabled"
@@ -4372,6 +4859,7 @@ class TradingLab:
             live_result = self._try_open_live(
                 sig, live_cfg, decision, pair, level_type, ai_skip_reason,
                 conviction=_confl_conv,
+                fp_composite=float(fingerprint_data.get("composite", 0.0)),
             )
 
         # --- Summarise into a single mode label ---
@@ -4420,10 +4908,12 @@ class TradingLab:
         # real Claude entry on the same pair.
         min_score = float(paper_cfg.get("min_confidence", 0.35))
         if is_rule_fallback:
-            min_score = max(min_score, float(paper_cfg.get("rule_fallback_min_score", 0.55)))
+            min_score = max(min_score, float(paper_cfg.get("rule_fallback_min_score", 0.45)))
         if decision.final_score < min_score:
             tag = "rule_fallback_low" if is_rule_fallback else "low_score"
-            return f"skip:{tag}:{decision.final_score:.2f}"
+            # Explain it fully: which number, the bar, and the decision's own reason.
+            why = (decision.reason_codes[0] if decision.reason_codes else "")[:60]
+            return f"skip:{tag}:score={decision.final_score:.2f}<min{min_score:.2f}|{why}"
 
         settings = self._paper_settings()
         if not settings.get("enabled") or settings.get("paper_kill_switch"):
@@ -4448,7 +4938,25 @@ class TradingLab:
                 and (held_fallback or conviction >= held_conv + upgrade_margin)
             )
             if not can_upgrade:
-                return f"skip:duplicate_pair:{pair}"
+                # Already holding this pair and not a clean upgrade. Hand it to the
+                # risk manager as a SCALE-IN candidate: a strong fresh signal on a
+                # held winner is a reason to ADD, not a dead skip.
+                rp = held.get("risk_plan") or {}
+                if isinstance(rp, str):
+                    rp = self._json_field(rp)
+                if (not is_rule_fallback
+                        and conviction >= float(paper_cfg.get("scale_in_min_conviction", 0.60))
+                        and int(held.get("adds_done", 0)) < int(rp.get("max_adds", 2))):
+                    cur = self._latest_close_price(pair)
+                    if cur > 0 and self._scale_in_position(held, cur, f"signal_reconfirm_conv{conviction:.2f}"):
+                        return f"scaled_in:{pair}:conv{conviction:.2f}"
+                _age = int(time.time() - float(held.get("opened_at") or 0))
+                _ep  = held.get("entry_price", "?")
+                return (f"skip:already_holding:{pair}:"
+                        f"entry@{_ep}:age{_age}s:"
+                        f"held_conv{held_conv:.2f}:new_conv{conviction:.2f}:"
+                        f"adds_done{held.get('adds_done',0)}:"
+                        "need_higher_conviction_or_use_scale_in")
             try:
                 self.remove_paper_position(
                     held.get("position_id"),
@@ -4464,6 +4972,22 @@ class TradingLab:
         notional     = float(paper_cfg.get("notional_usd", 50.0))
         entry_price  = decision.best_entry or self._latest_close_price(pair)
         strategy_name = self._resolve_strategy_name(decision.selected_strategy)
+
+        # --- ATR bracket A/B (paper-only test of the walk-forward-validated config) ---
+        # walk_forward_entry_validation.py: a WIDE 2xATR stop + 1.5 R:R is the only +EV
+        # bracket (43-49% WR vs the live 17%). This OVERRIDES the shared decision bracket
+        # for PAPER ONLY; the live path (_try_open_live) is untouched. Falls back to the
+        # decision's own stop/TP when ATR is unavailable or the knob is off.
+        stop_price = decision.stop_price
+        take_profit_price = decision.take_profit_price
+        if paper_cfg.get("atr_bracket_enabled") and entry_price and entry_price > 0:
+            _atr = self._pair_atr(pair, str(paper_cfg.get("atr_bracket_tf", "15m")))
+            if _atr > 0:
+                _k = float(paper_cfg.get("atr_stop_mult", 2.0))
+                _rr = float(paper_cfg.get("reward_risk_target", 1.5))
+                stop_price = round(entry_price - _atr * _k, 8)
+                take_profit_price = round(entry_price + _atr * _k * _rr, 8)
+
         pos = self.open_paper_position({
             "pair": pair,
             "strategy": strategy_name,
@@ -4478,8 +5002,8 @@ class TradingLab:
             "entry_type": level_type,
             "signal_id": sig.get("signal_id", ""),
             "level_type": level_type,
-            "stop_price": decision.stop_price,
-            "take_profit_price": decision.take_profit_price,
+            "stop_price": stop_price,
+            "take_profit_price": take_profit_price,
             "notes": (decision.reason_codes[0] if decision.reason_codes else ""),
             "fingerprint_edge":    fingerprint_data.get("edge", 0.0),
             "fingerprint_samples": fingerprint_data.get("samples", 0),
@@ -4504,6 +5028,7 @@ class TradingLab:
         level_type: str,
         ai_skip_reason: str,
         conviction: float = 0.0,
+        fp_composite: float = 0.0,
     ) -> str:
         """Attempt to open a live position. Returns 'opened:<id>' or 'skip:<reason>'.
 
@@ -4530,7 +5055,7 @@ class TradingLab:
             decision.reason_codes and str(decision.reason_codes[0]).startswith("rule_fallback")
         )
         if (not relax and is_rule_fallback and decision.final_score < float(
-                live_cfg.get("rule_fallback_min_score", 0.7))):
+                live_cfg.get("rule_fallback_min_score", 0.55))):
             return f"skip:rule_fallback_low:{decision.final_score:.2f}"
 
         # Verified-only safety gate: both USDT and the base token must have
@@ -4543,6 +5068,53 @@ class TradingLab:
         min_conf = 0.35 if relax else float(live_cfg.get("min_confidence", 0.65))
         if confidence < min_conf:
             return f"skip:low_confidence:{confidence:.2f}"
+
+        # ── High-conviction-only entry gate (operator-tunable) ───────────────────────
+        # The book bleeds on low-quality entries (11% win rate). The signal's raw
+        # confidence can pass while the AI/rule DECISION conviction (final_score, the value
+        # actually stamped on the position) is 0.0-0.3. Gate on that real conviction, and
+        # require a proven positive directional edge so capital concentrates on genuine
+        # setups (TRX/CAKE) instead of the noise tail. Under the daily-minimum guarantee we
+        # keep a softer conviction floor (best-available, not garbage) and skip the hard
+        # edge/focus filters so the required daily trade still goes through. Knobs:
+        #   min_conviction, min_conviction_relax, min_entry_fp_edge,
+        #   min_entry_fp_samples, focus_pairs  (all in live_auto_signal.json)
+        conviction_score = float(decision.final_score or 0.0)
+        min_conv = (float(live_cfg.get("min_conviction_relax", 0.45)) if relax
+                    else float(live_cfg.get("min_conviction", 0.60)))
+        if conviction_score < min_conv:
+            return f"skip:low_conviction:{conviction_score:.2f}<{min_conv:.2f}"
+
+        if not relax:
+            min_edge = float(live_cfg.get("min_entry_fp_edge", 0.10))
+            min_edge_samples = int(live_cfg.get("min_entry_fp_samples", 30))
+            if min_edge > 0:
+                fp_edge, fp_samples = self._pair_fp_edge(pair)
+                # Only veto when we have enough history to trust the (negative) edge.
+                if fp_samples >= min_edge_samples and fp_edge < min_edge:
+                    return f"skip:weak_edge:{fp_edge:+.2f}<{min_edge:.2f}:n={fp_samples}"
+
+            focus = [str(p).upper() for p in (live_cfg.get("focus_pairs") or []) if str(p).strip()]
+            if focus and pair.upper() not in focus:
+                return f"skip:not_focus_pair:{pair}"
+
+        if not relax and fp_composite > 0.0:
+            min_composite = float(live_cfg.get("min_composite_score", 0.0))
+            if min_composite > 0.0 and fp_composite < min_composite:
+                return f"skip:live_low_composite:{fp_composite:.3f}<{min_composite:.2f}"
+
+        # Reward:risk floor — only risk capital when the setup pays at least min_rr to 1.
+        # Losing on a bad fill hurts twice as much when the upside was capped; this stops
+        # us from entering trades the math never favored. Relaxed for the compliance trade.
+        if not relax:
+            entry_est = float(decision.best_entry or 0.0) or self._latest_close_price(pair)
+            stop_p = float(decision.stop_price or 0.0)
+            tp_p = float(decision.take_profit_price or 0.0)
+            if entry_est > 0 and stop_p > 0 and tp_p > 0 and entry_est > stop_p:
+                rr = (tp_p - entry_est) / (entry_est - stop_p)
+                min_rr = float(live_cfg.get("min_reward_risk", 1.5))
+                if rr < min_rr:
+                    return f"skip:low_rr:{rr:.2f}<{min_rr:.1f}"
 
         # BTC-regime veto: a long-only alt book should NOT open new alt longs into
         # a market-wide BTC breakdown. Only exceptional conviction (≥0.85) passes —
@@ -4563,8 +5135,34 @@ class TradingLab:
                 return f"skip:live_duplicate_pair:{pair}"
             if len(live_active) >= max_open:
                 return f"skip:live_max_open:{max_open}:{len(live_active)}_active"
+        except Exception as exc:
+            return f"skip:live_db_error:{str(exc)[:80]}"
+
+        # Fee-drag sizing: a fixed tiny notional pays the same %-swap-cost on every trade,
+        # so spraying many small bets bleeds fees and over-commits a small wallet. Size each
+        # entry as a conviction-tilted fraction of AVAILABLE USDT instead — best setups get
+        # the most capital, we never try to spend USDT we don't have, and capital
+        # concentrates into fewer, larger, higher-quality trades. Falls back to the fixed
+        # base notional if the balance can't be read. Knobs: capital_fraction_per_trade,
+        # size_conviction_tilt, notional_usd (floor), live reserve kept at 10%.
+        base_notional = float(live_cfg.get("notional_usd", 50.0))
+        notional = base_notional
+        try:
+            from control_plane.twak_adapter import TwakAdapter as _TA
+            _wb = _TA(self.root).wallet_balance(chain="bsc")
+            _usdt = 0.0
+            for _t in (_wb.get("tokens") or []):
+                if str(_t.get("symbol", "")).upper() == "USDT":
+                    _usdt = float(_t.get("balance") or 0.0)
+                    break
+            if _usdt > 1.0:
+                _frac = float(live_cfg.get("capital_fraction_per_trade", 0.5))
+                _tilt_amp = float(live_cfg.get("size_conviction_tilt", 0.8))
+                _conv = max(0.0, min(1.0, float(decision.final_score or 0.0)))
+                _tilt = (1.0 - _tilt_amp / 2.0) + _tilt_amp * _conv   # ~0.6x..1.4x at amp 0.8
+                notional = round(min(_usdt * 0.90, max(base_notional * 0.5, _usdt * _frac * _tilt)), 2)
         except Exception:
-            pass  # DB offline — let open_live_position handle gate
+            pass
 
         try:
             pos = self.open_live_position({
@@ -4574,7 +5172,7 @@ class TradingLab:
                 "confidence": decision.final_score,
                 "conviction": conviction,
                 "entry_type": level_type,
-                "notional_usd": float(live_cfg.get("notional_usd", 50.0)),
+                "notional_usd": notional,
                 "signal_id": sig.get("signal_id", ""),
                 "source": "ai_router",
                 "stop_price": decision.stop_price,
@@ -4621,6 +5219,36 @@ class TradingLab:
             return float(row["close"]) if row else 0.0
         except Exception:
             return 0.0
+
+    def _pair_atr(self, pair: str, timeframe: str = "15m", period: int = 14) -> float:
+        """ATR(period) from the most recent candles in market_structure DB.
+
+        Lightweight Wilder-free SMA-of-true-range — enough to size a stop. Returns
+        0.0 when unavailable so callers fall back to the existing bracket.
+        """
+        if not self.market_structure_db.exists():
+            return 0.0
+        from event_pipeline.market_structure.schema import open_db
+        try:
+            conn = open_db(self.market_structure_db)
+            rows = conn.execute(
+                "SELECT high, low, close FROM candles WHERE pair=? AND timeframe=? "
+                "ORDER BY ts DESC LIMIT ?",
+                (pair, timeframe, int(period) + 1),
+            ).fetchall()
+            conn.close()
+        except Exception:
+            return 0.0
+        if not rows or len(rows) < 2:
+            return 0.0
+        rows = list(reversed(rows))
+        trs: list[float] = []
+        prev_close = float(rows[0]["close"])
+        for r in rows[1:]:
+            h, l, c = float(r["high"]), float(r["low"]), float(r["close"])
+            trs.append(max(h - l, abs(h - prev_close), abs(l - prev_close)))
+            prev_close = c
+        return sum(trs) / len(trs) if trs else 0.0
 
     def _build_router_state_from_market_structure(
         self,
@@ -4880,6 +5508,26 @@ class TradingLab:
             current["pair_whitelist"] = [str(x) for x in cfg["pair_whitelist"]]
         if "defensive_hold" in cfg:
             current["defensive_hold"] = bool(cfg["defensive_hold"])
+        # --- ATR bracket + time-exit A/B knobs (walk-forward-validated config) ---
+        if "atr_bracket_enabled" in cfg:
+            current["atr_bracket_enabled"] = bool(cfg["atr_bracket_enabled"])
+        if "atr_bracket_tf" in cfg:
+            current["atr_bracket_tf"] = str(cfg["atr_bracket_tf"])
+        if "atr_stop_mult" in cfg:
+            v = float(cfg["atr_stop_mult"])
+            if not 0.5 <= v <= 5.0:
+                raise ValueError("atr_stop_mult must be 0.5-5.0")
+            current["atr_stop_mult"] = v
+        if "reward_risk_target" in cfg:
+            v = float(cfg["reward_risk_target"])
+            if not 0.5 <= v <= 5.0:
+                raise ValueError("reward_risk_target must be 0.5-5.0")
+            current["reward_risk_target"] = v
+        if "time_exit_s" in cfg:
+            v = int(cfg["time_exit_s"])
+            if not 0 <= v <= 86400:
+                raise ValueError("time_exit_s must be 0-86400 (0=disabled)")
+            current["time_exit_s"] = v
         settings["auto_signal"] = current
         settings["updated_at"] = int(time.time())
         self._write_json(self.paper_state_path, settings)
@@ -4916,14 +5564,63 @@ class TradingLab:
             current["notional_usd"] = v
         if "max_open_auto" in cfg:
             v = int(cfg["max_open_auto"])
-            if not 1 <= v <= 5:
-                raise ValueError("live max_open_auto must be 1-5")
+            if not 1 <= v <= 20:
+                raise ValueError("live max_open_auto must be 1-20")
             current["max_open_auto"] = v
+        # High-conviction entry knobs — concentrate capital on real edges.
+        if "min_conviction" in cfg:
+            v = float(cfg["min_conviction"])
+            if not 0.0 <= v <= 1.0:
+                raise ValueError("min_conviction must be 0.0-1.0")
+            current["min_conviction"] = v
+        if "min_conviction_relax" in cfg:
+            v = float(cfg["min_conviction_relax"])
+            if not 0.0 <= v <= 1.0:
+                raise ValueError("min_conviction_relax must be 0.0-1.0")
+            current["min_conviction_relax"] = v
+        if "min_entry_fp_edge" in cfg:
+            v = float(cfg["min_entry_fp_edge"])
+            if not 0.0 <= v <= 1.0:
+                raise ValueError("min_entry_fp_edge must be 0.0-1.0")
+            current["min_entry_fp_edge"] = v
+        if "min_entry_fp_samples" in cfg:
+            v = int(cfg["min_entry_fp_samples"])
+            if v < 0:
+                raise ValueError("min_entry_fp_samples must be >= 0")
+            current["min_entry_fp_samples"] = v
+        if "focus_pairs" in cfg:
+            current["focus_pairs"] = [str(x).upper() for x in (cfg["focus_pairs"] or [])]
+        # Softened structural exit + fee-drag sizing knobs.
+        if "structural_exit_dd_pct" in cfg:
+            v = float(cfg["structural_exit_dd_pct"])
+            if not 0.0 <= v <= 50.0:
+                raise ValueError("structural_exit_dd_pct must be 0-50")
+            current["structural_exit_dd_pct"] = v
+        if "capital_fraction_per_trade" in cfg:
+            v = float(cfg["capital_fraction_per_trade"])
+            if not 0.05 <= v <= 1.0:
+                raise ValueError("capital_fraction_per_trade must be 0.05-1.0")
+            current["capital_fraction_per_trade"] = v
+        if "size_conviction_tilt" in cfg:
+            v = float(cfg["size_conviction_tilt"])
+            if not 0.0 <= v <= 2.0:
+                raise ValueError("size_conviction_tilt must be 0.0-2.0")
+            current["size_conviction_tilt"] = v
         if "max_daily_loss_usd" in cfg:
             v = float(cfg["max_daily_loss_usd"])
             if v < 0:
                 raise ValueError("max_daily_loss_usd must be >= 0")
             current["max_daily_loss_usd"] = v
+        if "min_composite_score" in cfg:
+            v = float(cfg["min_composite_score"])
+            if not 0.0 <= v <= 1.0:
+                raise ValueError("min_composite_score must be 0.0-1.0")
+            current["min_composite_score"] = v
+        if "trail_after_profit_pct" in cfg:
+            v = float(cfg["trail_after_profit_pct"])
+            if not 0.0 <= v <= 15.0:
+                raise ValueError("trail_after_profit_pct must be 0.0-15.0")
+            current["trail_after_profit_pct"] = v
         if "live_broadcast_armed" in cfg:
             # Explicit arm/disarm.  Default is always OFF — must be set deliberately.
             # When arming, the full live gate must also be open.
@@ -5041,6 +5738,28 @@ class TradingLab:
                 f"LIVE BLOCKED: reserve check failed — "
                 f"${min_reserve:.2f} must remain after trade"
             )
+
+        # Total exposure cap — risk.max_total_exposure_pct of the live wallet.
+        # Only enforced when a real portfolio value is known: the price feed can read
+        # 0 when cold, and we must never block (or worse, divide-by-zero) on that.
+        if risk.max_total_exposure_pct > 0:
+            try:
+                pv = float((self.portfolio_status() or {}).get("wallet_value_usd") or 0.0)
+            except Exception:
+                pv = 0.0
+            if pv > 0:
+                open_notional = sum(
+                    float(p.get("notional_usd", 0) or 0)
+                    for p in self._live_positions()
+                    if p.get("status") in ("open", "pending")
+                )
+                exposure_cap = (risk.max_total_exposure_pct / 100.0) * pv
+                if open_notional + notional_usd > exposure_cap:
+                    raise ValueError(
+                        f"LIVE BLOCKED: total exposure ${open_notional + notional_usd:.2f} "
+                        f"exceeds {risk.max_total_exposure_pct:.0f}% of ${pv:.2f} "
+                        f"wallet (cap ${exposure_cap:.2f})"
+                    )
 
         # Loss cooldown
         if risk.loss_cooldown_minutes > 0:
@@ -5219,6 +5938,47 @@ class TradingLab:
         fee_usd = notional_usd * (self.LIVE_FEE_PCT_DEFAULT / 100.0)
         final_status = "open"
 
+        # FEE / SLIPPAGE GUARD. Compare the tokens the quote will actually give us
+        # to their value at the reliable mark price. A bad or illiquid route (the
+        # BNB-pegged-stable problem that would have cost ~$8 on a $20 trade) shows
+        # up as a large gap. We estimate the ROUND-TRIP cost (enter + later exit)
+        # and refuse to broadcast when it would eat more than max_swap_cost_pct of
+        # the trade — fees and slippage must never wreck a position.
+        max_swap_cost = float(self._live_auto_signal_config().get("max_swap_cost_pct", 0.03))
+        swap_cost_pct = None
+        cost_block = False
+        try:
+            if not quote_failed and quantity > 0:
+                # Primary: the DEX's OWN price-impact — the real round-trip slippage. The
+                # previous Binance-mark comparison conflated a Peg-token basis and a stale
+                # mark with cost, producing false 10%+ blocks on liquid routes (FIL, TRX)
+                # that actually quote at ~0% impact, starving us of good entries.
+                raw_impact = quote.get("priceImpact")
+                if raw_impact is None:
+                    raw_impact = quote.get("price_impact")
+                impact_frac = None
+                if raw_impact not in (None, ""):
+                    try:
+                        impact_frac = abs(float(str(raw_impact).strip().rstrip("%"))) / 100.0
+                    except (TypeError, ValueError):
+                        impact_frac = None
+
+                mark = self._latest_close_price(pair)
+                mark_cost = None
+                if mark > 0:
+                    mark_cost = max(0.0, (notional_usd - quantity * mark) / notional_usd) * 2.0
+
+                if impact_frac is not None:
+                    swap_cost_pct = round(impact_frac * 2.0, 4)   # round-trip
+                    # Block on real impact over the cap, OR a CATASTROPHIC mark gap (>15%,
+                    # a genuinely broken/illiquid route — not mere basis/staleness noise).
+                    cost_block = (swap_cost_pct > max_swap_cost) or (mark_cost is not None and mark_cost > 0.15)
+                elif mark_cost is not None:
+                    swap_cost_pct = round(mark_cost, 4)           # fallback: mark estimate
+                    cost_block = swap_cost_pct > max_swap_cost
+        except Exception:
+            pass
+
         # Broadcast is gated by an explicit operator arm flag (default OFF), independent of
         # the authorization gate. This lets the full execution path run in PREVIEW (real quote,
         # real computed quantity, no on-chain swap) until the operator deliberately arms it.
@@ -5226,6 +5986,15 @@ class TradingLab:
         if quote_failed:
             # TWAK quote failed/unavailable: record as pending, no price.
             final_status = "pending"
+        elif cost_block:
+            # Route too expensive — fees/slippage would wreck the trade. Do NOT
+            # broadcast; park as pending so the operator (and Telegram) can see it.
+            final_status = "pending"
+            self._append_live_event("live_swap_cost_blocked", {
+                "pair": pair, "swap_cost_pct": swap_cost_pct,
+                "max_swap_cost_pct": max_swap_cost,
+                "reason": f"swap cost {swap_cost_pct:.1%} exceeds cap {max_swap_cost:.1%}",
+            })
         elif not broadcast_armed:
             # PREVIEW: real quote + quantity computed above, but no broadcast.
             final_status = "pending"
@@ -5326,6 +6095,22 @@ class TradingLab:
         self._append_live_event("live_position_opened", position)
         return position
 
+    @staticmethod
+    def _onchain_token_balance(adapter, token_addr: str, *, chain: str = "bsc") -> "float | None":
+        """Authoritative on-chain balance of `token_addr` in the agent wallet.
+
+        Uses a DIRECT per-contract read (not `wallet balance`, whose enumerated token list
+        silently omits held BEP-20s like TRX/FET — sizing a sell off it abandons real
+        holdings). Returns the float balance, 0.0 when genuinely none is held, or None when
+        the lookup failed — so a transient error never makes us reconcile-close a real
+        position or sell a blind quantity.
+        """
+        bal = adapter.wallet_balance(chain=chain)
+        owner = bal.get("address") if isinstance(bal, dict) else None
+        if not owner:
+            return None
+        return adapter.token_balance(owner, token_addr, chain=chain)
+
     def close_live_position(
         self,
         position_id: str,
@@ -5371,21 +6156,36 @@ class TradingLab:
                 raise RuntimeError(f"cannot sell {pair}: unverified contract")
             usdt_addr, token_addr = contracts
             from control_plane.twak_adapter import TwakAdapter
+            adapter = TwakAdapter(self.root)
             cp_state = self._control_plane.load_state()
-            receipt = TwakAdapter(self.root).swap_execute(
-                pair, "sell", quantity, uuid.uuid4().hex[:24],
-                from_token_address=token_addr, to_token_address=usdt_addr,
-                chain="bsc", slippage_bps=int(row.get("slippage_bps") or 50),
-                emergency_stop=cp_state.emergency_stop,
-                live_execution_authorized=cp_state.live_execution_authorized,
-            )
-            if receipt.get("error"):
-                raise RuntimeError(f"sell swap failed: {receipt.get('error')}")
-            sell_tx = receipt.get("hash") or receipt.get("tx_hash") or receipt.get("txHash")
-            # Use the REAL achieved price for PnL when available.
-            got_usdt = float(receipt.get("amount_out") or receipt.get("to_amount") or 0.0)
-            if got_usdt > 0 and quantity > 0:
-                close_price = got_usdt / quantity
+
+            # Reconcile against the REAL on-chain balance before selling. Two failure
+            # modes both surface as SafeTransferFromFailed (0xf4059071) when we sell the
+            # stored quantity blindly:
+            #   1. The stored quantity is the quoted amount and is fractionally ABOVE the
+            #      actual balance (swap fees / rounding) → transferFrom reverts.
+            #   2. A phantom fill (buy reverted but recorded) leaves us holding nothing.
+            real_bal = self._onchain_token_balance(adapter, token_addr, chain="bsc")
+            if real_bal is not None and real_bal <= 0.0:
+                # Nothing on-chain to sell — reconcile-close instead of retrying forever.
+                reason = f"reconciled_no_balance:{reason}"
+            else:
+                # Sell what we actually hold, with a tiny haircut so dust never reverts.
+                sell_qty = quantity if real_bal is None else min(quantity, real_bal) * 0.999
+                receipt = adapter.swap_execute(
+                    pair, "sell", sell_qty, uuid.uuid4().hex[:24],
+                    from_token_address=token_addr, to_token_address=usdt_addr,
+                    chain="bsc", slippage_bps=int(row.get("slippage_bps") or 50),
+                    emergency_stop=cp_state.emergency_stop,
+                    live_execution_authorized=cp_state.live_execution_authorized,
+                )
+                if receipt.get("error"):
+                    raise RuntimeError(f"sell swap failed: {receipt.get('error')}")
+                sell_tx = receipt.get("hash") or receipt.get("tx_hash") or receipt.get("txHash")
+                # Use the REAL achieved price for PnL when available.
+                got_usdt = float(receipt.get("amount_out") or receipt.get("to_amount") or 0.0)
+                if got_usdt > 0 and quantity > 0:
+                    close_price = got_usdt / quantity
 
         if direction == "long":
             realized = (close_price - fill_price) * quantity - fee_usd
@@ -5607,6 +6407,32 @@ class TradingLab:
         ensure_schema(conn)
         return conn
 
+    def _pair_fp_edge(self, pair: str) -> "tuple[float, int]":
+        """Aggregate directional fingerprint edge for a pair across all level types.
+
+        Returns (edge, samples) where edge is -1..+1 (positive = the pair has historically
+        reacted UP at its levels). Used by the high-conviction entry gate to concentrate
+        capital on proven edges (e.g. TRX/CAKE) and skip the long negative-edge tail.
+        """
+        try:
+            conn = self._ms_conn()
+            try:
+                row = conn.execute(
+                    "SELECT COALESCE(SUM(bounce_bullish_count+breakout_bullish_count),0), "
+                    "COALESCE(SUM(bounce_bearish_count+breakout_bearish_count),0), "
+                    "COALESCE(SUM(sample_count),0) "
+                    "FROM level_fingerprints WHERE pair=?",
+                    (pair,),
+                ).fetchone()
+            finally:
+                conn.close()
+        except Exception:
+            return 0.0, 0
+        bull, bear, samples = int(row[0] or 0), int(row[1] or 0), int(row[2] or 0)
+        directional = bull + bear
+        edge = (bull - bear) / directional if directional else 0.0
+        return edge, samples
+
     def market_watch_config(self) -> list[dict]:
         """Return the list of (pair, timeframe) pairs being actively monitored."""
         try:
@@ -5618,6 +6444,185 @@ class TradingLab:
             return [dict(r) for r in rows]
         except Exception:
             return []
+
+    def coverage(self) -> dict:
+        """Full mapping-coverage picture for the Mapping Coverage dashboard.
+
+        Aggregates server-side, per approved/competition pair:
+          - which timeframes are mapped (candle counts) + freshness age per TF;
+          - liquidity-zone / key-level counts (total + per contributing TF);
+          - trendline (regression channel) and channel/pivot fingerprint counts;
+          - recent signal/event counts (total + last 24h).
+        The pair universe is the competition-eligible set from key_levels.json
+        (so we show every approved token, even ones with no zones yet), unioned
+        with any pair that actually has candles/zones/signals in the DB.
+
+        Read-only. Polls market_structure.sqlite + key_levels.json only — does
+        NOT touch /api/lab-scale state, so it is safe for hot polling.
+        """
+        now = int(time.time())
+        COMP_TFS = ["1h", "4h", "1d", "1w"]  # timeframes the competition cares about
+        ALL_TFS = ["1m", "5m", "15m", "1h", "4h", "1d", "1w"]
+        TREND_TYPES = ("regression_upper", "regression_lower")
+        CHANNEL_TYPES = ("pivot_high_approach", "pivot_low_approach",
+                         "equal_highs", "equal_lows")
+
+        pairs: dict[str, dict] = {}
+
+        def _row(pair: str) -> dict:
+            if pair not in pairs:
+                pairs[pair] = {
+                    "pair": pair,
+                    "competition_eligible": False,
+                    "timeframes": {},          # tf -> {candles, last_ts, age_s, stale}
+                    "mapped_tfs": [],
+                    "comp_tfs_mapped": 0,       # of the 4 competition TFs
+                    "zones_total": 0,
+                    "zones_by_class": {},       # major/minor/...
+                    "zones_by_tf": {},          # tf -> count (contributing)
+                    "key_level_count": 0,       # from key_levels.json
+                    "trendlines": 0,            # regression-channel fingerprints
+                    "channels": 0,              # pivot/equal-h/l fingerprints
+                    "signals_total": 0,
+                    "signals_24h": 0,
+                    "current_price": None,
+                    "confirmation_state": None,
+                    "freshest_age_s": None,
+                }
+            return pairs[pair]
+
+        # 1) Competition-eligible universe + key-level counts from key_levels.json
+        kl_generated_at = 0
+        try:
+            kl = self._read_json(self.key_levels_path) or {}
+            kl_generated_at = int(kl.get("generated_at") or 0)
+            for p in kl.get("pairs", []):
+                pair = p.get("pair")
+                if not pair:
+                    continue
+                row = _row(pair)
+                row["competition_eligible"] = bool(p.get("competition_eligible"))
+                row["key_level_count"] = int(p.get("level_count") or 0)
+                if p.get("current_price") is not None:
+                    row["current_price"] = p.get("current_price")
+                conf = p.get("confirmation") or {}
+                row["confirmation_state"] = conf.get("state")
+        except Exception:
+            pass
+
+        if not self.market_structure_db.exists():
+            elig = [r for r in pairs.values() if r["competition_eligible"]]
+            return {
+                "checked_at": now,
+                "key_levels_generated_at": kl_generated_at,
+                "summary": {"pairs_total": len(pairs), "pairs_eligible": len(elig),
+                            "pairs_mapped": 0, "zones_total": 0, "trendlines_total": 0,
+                            "channels_total": 0, "signals_total": 0},
+                "competition_timeframes": COMP_TFS,
+                "all_timeframes": ALL_TFS,
+                "pairs": list(pairs.values()),
+            }
+
+        try:
+            open_db = __import__('event_pipeline.market_structure.schema',
+                                 fromlist=['open_db']).open_db
+            with closing(open_db(self.market_structure_db)) as conn:
+                # 2) Candle coverage + freshness per pair/timeframe
+                for r in conn.execute(
+                    "SELECT pair, timeframe, MAX(ts) AS last_ts, COUNT(*) AS n "
+                    "FROM candles GROUP BY pair, timeframe"
+                ).fetchall():
+                    row = _row(r["pair"])
+                    last_ts = r["last_ts"] or 0
+                    age = (now - last_ts) if last_ts else None
+                    # staleness budget scales with the bar size
+                    budget = {"1m": 300, "5m": 1200, "15m": 3600, "1h": 7800,
+                              "4h": 30000, "1d": 172800, "1w": 1209600}.get(
+                                  r["timeframe"], 7800)
+                    row["timeframes"][r["timeframe"]] = {
+                        "candles": r["n"],
+                        "last_ts": last_ts,
+                        "age_s": age,
+                        "stale": (age is None) or (age > budget),
+                    }
+
+                # 3) Liquidity zones: total + per-class + per contributing TF
+                for r in conn.execute(
+                    "SELECT pair, classification, timeframes, COUNT(*) AS n "
+                    "FROM liquidity_zones WHERE active=1 "
+                    "GROUP BY pair, classification, timeframes"
+                ).fetchall():
+                    row = _row(r["pair"])
+                    n = r["n"] or 0
+                    row["zones_total"] += n
+                    cls = r["classification"] or "minor"
+                    row["zones_by_class"][cls] = row["zones_by_class"].get(cls, 0) + n
+                    try:
+                        for tf in json.loads(r["timeframes"] or "[]"):
+                            row["zones_by_tf"][tf] = row["zones_by_tf"].get(tf, 0) + n
+                    except Exception:
+                        pass
+
+                # 4) Trendlines (regression channel) + channels (pivots/equal h-l)
+                want = TREND_TYPES + CHANNEL_TYPES
+                qmarks = ",".join("?" * len(want))
+                for r in conn.execute(
+                    f"SELECT pair, level_type, COUNT(*) AS n FROM level_fingerprints "
+                    f"WHERE level_type IN ({qmarks}) GROUP BY pair, level_type",
+                    want,
+                ).fetchall():
+                    row = _row(r["pair"])
+                    if r["level_type"] in TREND_TYPES:
+                        row["trendlines"] += r["n"] or 0
+                    else:
+                        row["channels"] += r["n"] or 0
+
+                # 5) Recent signal/event counts (total + last 24h)
+                day_ago = now - 86400
+                for r in conn.execute(
+                    "SELECT pair, COUNT(*) AS n, "
+                    "SUM(CASE WHEN generated_at >= ? THEN 1 ELSE 0 END) AS n24 "
+                    "FROM pending_signals GROUP BY pair",
+                    (day_ago,),
+                ).fetchall():
+                    row = _row(r["pair"])
+                    row["signals_total"] += r["n"] or 0
+                    row["signals_24h"] += r["n24"] or 0
+        except Exception:
+            pass
+
+        # 6) Derive rollups per pair
+        for row in pairs.values():
+            tfs = row["timeframes"]
+            row["mapped_tfs"] = sorted(tfs.keys(),
+                                       key=lambda t: ALL_TFS.index(t) if t in ALL_TFS else 99)
+            row["comp_tfs_mapped"] = sum(1 for t in COMP_TFS if t in tfs)
+            ages = [v["age_s"] for v in tfs.values() if v.get("age_s") is not None]
+            row["freshest_age_s"] = min(ages) if ages else None
+
+        rows = sorted(pairs.values(), key=lambda r: r["pair"])
+        eligible = [r for r in rows if r["competition_eligible"]]
+        mapped = [r for r in rows if r["mapped_tfs"]]
+        summary = {
+            "pairs_total": len(rows),
+            "pairs_eligible": len(eligible),
+            "pairs_mapped": len(mapped),
+            "pairs_eligible_mapped": sum(1 for r in eligible if r["mapped_tfs"]),
+            "zones_total": sum(r["zones_total"] for r in rows),
+            "trendlines_total": sum(r["trendlines"] for r in rows),
+            "channels_total": sum(r["channels"] for r in rows),
+            "signals_total": sum(r["signals_total"] for r in rows),
+            "signals_24h_total": sum(r["signals_24h"] for r in rows),
+            "last_scan_age_s": (now - kl_generated_at) if kl_generated_at else None,
+        }
+        return {
+            "checked_at": now,
+            "key_levels_generated_at": kl_generated_at,
+            "summary": summary,
+            "competition_timeframes": COMP_TFS,
+            "all_timeframes": ALL_TFS,
+            "pairs": rows,
+        }
 
     def _zones_summary(self) -> dict:
         """Quick zone summary for the /api/lab snapshot."""
@@ -5819,9 +6824,22 @@ class TradingLab:
             if not z:
                 return None
             c = float(z["center_price"])
+            tfs_raw = z.get("timeframes") or "[]"
+            if isinstance(tfs_raw, str):
+                import json as _j
+                try:
+                    tfs = _j.loads(tfs_raw)
+                except Exception:
+                    tfs = []
+            else:
+                tfs = list(tfs_raw)
             return {"center": c, "kind": z.get("kind"),
                     "significance": round(float(z.get("significance") or 0.0), 1),
-                    "distance_pct": round((price - c) / price * 100, 2)}
+                    "distance_pct": round((price - c) / price * 100, 2),
+                    "classification": z.get("classification", "minor"),
+                    "timeframes": tfs,
+                    "reaction_count": int(z.get("reaction_count") or 0),
+                    "reaction_rate": round(float(z.get("reaction_rate") or 0.0), 3)}
 
         return {
             "price": price,
@@ -5854,12 +6872,38 @@ class TradingLab:
             return "Skipped — bearish trend regime (spot-long only)"
         if "wrong_direction" in low or "short" in low:
             return "Skipped — bearish/short signal (spot-long only)"
+        if "low_edge_block" in low:
+            import re as _re
+            m = _re.search(r"edge=([0-9.]+)<([0-9.]+):samples=(\d+)", blob)
+            if m:
+                return (f"Skipped — no proven edge ({float(m.group(1))*100:.1f}% < "
+                        f"{float(m.group(2))*100:.0f}% floor, {m.group(3)} samples)")
+            return "Skipped — fingerprint edge below floor"
+        if "bearish_signal" in low or "toxic_event" in low:
+            return "Skipped — bearish signal (spot-long book)"
         if "noise" in low or "no_edge" in low:
             return "Skipped — no statistical edge (proven noise)"
+        if "btc_risk_off" in low:
+            return "Skipped — BTC regime risk-off (alt longs vetoed)"
+        if "live_max_open" in low or "max_open" in low:
+            import re as _re
+            m = _re.search(r"max_open:(\d+):(\d+)", blob)
+            return (f"Skipped — max concurrent positions reached ({m.group(2)}/{m.group(1)})"
+                    if m else "Skipped — max concurrent positions reached")
+        if "low_rr" in low:
+            import re as _re
+            m = _re.search(r"low_rr:([0-9.]+)<([0-9.]+)", blob)
+            return (f"Skipped — reward:risk {m.group(1)} below {m.group(2)} floor"
+                    if m else "Skipped — reward:risk below floor")
+        if "low_composite" in low or "low_score" in low:
+            return "Skipped — composite/edge score below threshold"
         if "rule_fallback" in low:
             return "No trade — rule fallback found no qualifying setup"
         if "low_confidence" in low:
-            return "Skipped — confidence below stack threshold"
+            import re as _re
+            m = _re.search(r"low_confidence:([0-9.]+)", blob)
+            return (f"Skipped — confidence {float(m.group(1)):.0%} below threshold"
+                    if m else "Skipped — confidence below stack threshold")
         if "duplicate_pair" in low:
             return "Skipped — already holding this pair"
         if "defensive_hold" in low:
@@ -6093,6 +7137,992 @@ class TradingLab:
 
     # ── Confluence engine ─────────────────────────────────────────────────────────
 
+    # Strategy 1 — pair focus: the pairs whose edges are cleanest in our own data
+    # get a small conviction lift; the noisy majors get a small trim.
+    _FOCUS_PAIRS = {"TRX/USDT", "BNB/USDT", "ADA/USDT", "DOGE/USDT", "XRP/USDT", "LINK/USDT"}
+    _NOISY_PAIRS = {"BTC/USDT", "ETH/USDT", "SOL/USDT"}
+    # Strategy 3 — stacked dip: oversold signals that, when they cluster on a pair,
+    # mark a washout worth leaning into.
+    _OVERSOLD_EVENTS = {"sma_cross_below_20", "sma_cross_below_50", "sma_cross_below_200",
+                        "bb_lower_touch", "regression_lower", "fib_500", "fib_618", "equal_lows"}
+    _recent_dip_signals: dict = {}  # pair -> [(event, ts), ...]
+
+    def _stacked_dip_boost(self, pair: str, event_type: str) -> float:
+        """Strategy 3: when two or more DIFFERENT oversold signals fire on the same
+        pair within 15 min, that is a washout cluster — lift conviction."""
+        if event_type not in self._OVERSOLD_EVENTS:
+            return 0.0
+        now = time.time()
+        lst = self.__class__._recent_dip_signals.setdefault(pair, [])
+        lst.append((event_type, now))
+        lst[:] = [(e, t) for e, t in lst if now - t < 900]
+        return 0.06 if len({e for e, t in lst}) >= 2 else 0.0
+
+    # Symbol → CoinGecko id for deep history (major liquid pairs that actually have
+    # multi-year magnets worth mapping).
+    _CG_ID = {
+        "BTC": "bitcoin", "ETH": "ethereum", "BNB": "binancecoin", "SOL": "solana",
+        "XRP": "ripple", "ADA": "cardano", "DOGE": "dogecoin", "TRX": "tron",
+        "LINK": "chainlink", "DOT": "polkadot", "AVAX": "avalanche-2", "LTC": "litecoin",
+        "BCH": "bitcoin-cash", "ATOM": "cosmos", "NEAR": "near", "UNI": "uniswap",
+        "AAVE": "aave", "FIL": "filecoin", "ETC": "ethereum-classic", "XLM": "stellar",
+        "ZEC": "zcash", "COMP": "compound-governance-token", "SUI": "sui", "TON": "the-open-network",
+        "INJ": "injective-protocol", "PEPE": "pepe", "SHIB": "shiba-inu", "APT": "aptos",
+        "ARB": "arbitrum", "OP": "optimism", "FET": "fetch-ai", "RUNE": "thorchain",
+        "CAKE": "pancakeswap-token", "PENDLE": "pendle", "LDO": "lido-dao", "SNX": "havven",
+        # NOTE: SIREN is priced from the DEX (see _BSC_CONTRACTS), NOT CoinGecko —
+        # CoinGecko's siren-2 quotes $0.11 (phantom), but the $2.3M of real PancakeSwap
+        # liquidity trades at $0.04. We execute on the DEX, so the DEX price is truth.
+    }
+
+    # BSC-only tokens we price directly from the DEX (DexScreener) because the CEX/
+    # aggregate price diverges from the on-chain price we actually trade at.
+    _BSC_CONTRACTS = {"SIREN": "0x997a58129890bbda032231a52ed1ddc845fc18e1"}
+    _cg_ohlc_cache: dict = {}  # symbol -> (candles, ts)
+
+    def _coingecko_ohlc(self, pair: str) -> list[dict]:
+        """Deep daily-scale OHLC from CoinGecko (a year of 4-day candles on the demo
+        tier) so MAJOR multi-year magnets like ETH ~1500 are mappable. Cached 6h,
+        best-effort (returns [] on miss). Geo-unblocked, unlike Binance global."""
+        sym = pair.split("/", 1)[0].upper()
+        cgid = self._CG_ID.get(sym)
+        if not cgid:
+            return []
+        now = time.time()
+        hit = self.__class__._cg_ohlc_cache.get(sym)
+        if hit and now - hit[1] < 21600:
+            return hit[0]
+        out: list[dict] = []
+        key = os.environ.get("COINGECKO_API_KEY", "")
+        if key:
+            try:
+                import urllib.request as _u, json as _j
+                req = _u.Request(
+                    f"https://api.coingecko.com/api/v3/coins/{cgid}/ohlc?vs_currency=usd&days=365",
+                    headers={"x-cg-demo-api-key": key})
+                d = _j.loads(_u.urlopen(req, timeout=15).read())
+                out = [{"ts": int(c[0] / 1000), "open": c[1], "high": c[2],
+                        "low": c[3], "close": c[4], "volume": 0.0} for c in d if len(c) >= 5]
+            except Exception:
+                out = []
+        self.__class__._cg_ohlc_cache[sym] = (out, now)
+        return out
+
+    _bsc_price_cache: dict = {}  # sym -> (price, ts)
+
+    def _dex_token_price(self, sym: str) -> float:
+        """On-chain DEX price (DexScreener, highest-liquidity BSC pool) for a token we
+        execute against on PancakeSwap. The truth for tokens whose CEX/aggregate price
+        diverges (e.g. SIREN: DEX $0.04 vs CoinGecko $0.11). Cached 60s."""
+        addr = self._BSC_CONTRACTS.get(sym)
+        if not addr:
+            return 0.0
+        try:
+            import urllib.request as _u, json as _j
+            req = _u.Request(f"https://api.dexscreener.com/latest/dex/tokens/{addr}",
+                             headers={"User-Agent": "Mozilla/5.0"})
+            d = _j.loads(_u.urlopen(req, timeout=12).read())
+            pairs = sorted(d.get("pairs") or [],
+                           key=lambda p: -(p.get("liquidity", {}).get("usd") or 0))
+            if pairs and pairs[0].get("priceUsd"):
+                return float(pairs[0]["priceUsd"])
+        except Exception:
+            pass
+        return 0.0
+
+    def _bsc_poll_pairs(self) -> list[tuple]:
+        """BSC-only competition pairs to POLL — mapped via _CG_ID (CoinGecko) or
+        _BSC_CONTRACTS (DEX), eligible, but not on the Binance US WS feed. Each entry
+        is (pair, source_key, kind) where kind is 'cg' or 'dex'."""
+        comp = set(self._competition_pair_whitelist() or [])
+        out: list[tuple] = []
+        try:
+            from event_pipeline.market_structure.schema import open_db
+            now = int(time.time())
+            con = open_db(self.market_structure_db)
+            candidates = [(f"{s}/USDT", s, "dex") for s in self._BSC_CONTRACTS]
+            candidates += [(f"{s}/USDT", cg, "cg") for s, cg in self._CG_ID.items()]
+            for pair, key, kind in candidates:
+                if pair not in comp:
+                    continue
+                fresh = con.execute(
+                    "SELECT MAX(ts) FROM candles WHERE pair=? AND timeframe='1m'", (pair,)).fetchone()
+                if not (fresh and fresh[0] and now - int(fresh[0]) < 1800):  # not WS-fed
+                    out.append((pair, key, kind))
+            con.close()
+        except Exception:
+            pass
+        return out
+
+    def _bsc_token_price(self, pair: str) -> float:
+        """Current USD price for a BSC-only pair — DEX (DexScreener) for contract-mapped
+        tokens, else CoinGecko simple/price. Cached 60s."""
+        sym = pair.split("/", 1)[0].upper()
+        now = time.time()
+        hit = self.__class__._bsc_price_cache.get(sym)
+        if hit and now - hit[1] < 60:
+            return hit[0]
+        px = 0.0
+        if sym in self._BSC_CONTRACTS:
+            px = self._dex_token_price(sym)
+        else:
+            cgid = self._CG_ID.get(sym)
+            key = os.environ.get("COINGECKO_API_KEY", "")
+            if cgid and key:
+                try:
+                    import urllib.request as _u, json as _j
+                    req = _u.Request(
+                        f"https://api.coingecko.com/api/v3/simple/price?ids={cgid}&vs_currencies=usd",
+                        headers={"x-cg-demo-api-key": key})
+                    d = _j.loads(_u.urlopen(req, timeout=10).read())
+                    px = float(d.get(cgid, {}).get("usd") or 0.0)
+                except Exception:
+                    px = 0.0
+        if px > 0:
+            self.__class__._bsc_price_cache[sym] = (px, now)
+        return px
+
+    def _poll_bsc_prices(self) -> int:
+        """Poll BSC-only pairs (DEX for contract tokens, CoinGecko for the rest) and
+        upsert a live 5m candle, building a real feed over time. Returns count."""
+        pairs = self._bsc_poll_pairs()
+        if not pairs:
+            return 0
+        # Resolve each pair's current price from its correct source.
+        prices: dict[str, float] = {}
+        cg_ids = [k for _, k, kind in pairs if kind == "cg"]
+        if cg_ids:
+            key = os.environ.get("COINGECKO_API_KEY", "")
+            if key:
+                try:
+                    import urllib.request as _u, json as _j
+                    req = _u.Request(
+                        f"https://api.coingecko.com/api/v3/simple/price?ids={','.join(cg_ids)}&vs_currencies=usd",
+                        headers={"x-cg-demo-api-key": key})
+                    cg = _j.loads(_u.urlopen(req, timeout=15).read())
+                    for pair, k, kind in pairs:
+                        if kind == "cg":
+                            prices[pair] = float(cg.get(k, {}).get("usd") or 0.0)
+                except Exception:
+                    pass
+        for pair, k, kind in pairs:
+            if kind == "dex":
+                prices[pair] = self._dex_token_price(k)
+        now = int(time.time())
+        bucket = now - (now % 300)  # 5m bucket
+        n = 0
+        try:
+            from event_pipeline.market_structure.schema import open_db
+            con = open_db(self.market_structure_db)
+            for pair, k, kind in pairs:
+                px = prices.get(pair)
+                if not px:
+                    continue
+                px = float(px)
+                self.__class__._bsc_price_cache[pair.split("/")[0].upper()] = (px, time.time())
+                row = con.execute(
+                    "SELECT 1 FROM candles WHERE pair=? AND timeframe='5m' AND ts=?",
+                    (pair, bucket)).fetchone()
+                if row:
+                    con.execute(
+                        "UPDATE candles SET high=MAX(high,?), low=MIN(low,?), close=? "
+                        "WHERE pair=? AND timeframe='5m' AND ts=?", (px, px, px, pair, bucket))
+                else:
+                    con.execute(
+                        "INSERT OR IGNORE INTO candles (pair,timeframe,ts,open,high,low,close,volume) "
+                        "VALUES (?,?,?,?,?,?,?,0)", (pair, "5m", bucket, px, px, px, px))
+                n += 1
+            con.commit()
+            con.close()
+        except Exception:
+            return 0
+        return n
+
+    def _generate_magnet_signals(self) -> int:
+        """Generate long signals for poll-sourced pairs (PENDLE/TON) when price is
+        reacting at a strong FLOOR magnet. These pairs have no zone scanner, so their
+        magnets ARE the signal source. Throttled 30 min per pair."""
+        pairs = [t[0] for t in self._bsc_poll_pairs()]
+        if not pairs or not self.market_structure_db.exists():
+            return 0
+        from event_pipeline.market_structure.schema import ensure_schema, open_db, transaction
+        conn = open_db(self.market_structure_db)
+        ensure_schema(conn)
+        now = int(time.time())
+        inserted = 0
+        for pair in pairs:
+            price = self._bsc_token_price(pair) or self._latest_close_price(pair)
+            if price <= 0:
+                continue
+            mags = self._magnet_levels(pair)
+            floors = [m for m in mags if m.get("side") in ("floor", "both")
+                      and m.get("strength", 0) >= 0.6 and m["price"] <= price * 1.02]
+            if not floors:
+                continue
+            nearest = max(floors, key=lambda m: m["price"])
+            if abs(price - nearest["price"]) / price > 0.015:   # must be AT the magnet
+                continue
+            recent = conn.execute(
+                "SELECT 1 FROM pending_signals WHERE pair=? AND level_type='magnet_support' "
+                "AND generated_at>?", (pair, now - 1800)).fetchone()
+            if recent:
+                continue
+            conviction = min(0.7, 0.45 + float(nearest["strength"]) * 0.2)
+            signal_id = f"mag-{pair.replace('/', '')}-{now}"
+            try:
+                with transaction(conn):
+                    conn.execute(
+                        "INSERT OR IGNORE INTO pending_signals (signal_id,pair,timeframe,"
+                        "direction,confidence,level_type,entry_type,generated_at) "
+                        "VALUES (?,?,?,?,?,?,?,?)",
+                        (signal_id, pair, "5m", "long", conviction,
+                         "magnet_support", "magnet_reaction", now))
+                inserted += 1
+            except Exception:
+                pass
+        conn.close()
+        return inserted
+
+    _magnet_cache: dict = {}  # pair -> (magnets, ts)
+
+    def _magnet_levels(self, pair: str) -> list[dict]:
+        """High-importance MAGNET reaction levels for a pair — prices that rejected
+        sharp extensions repeatedly (the ETH ~1500 idea). Built from daily (major
+        levels) + hourly (recent) candles, merged. Cached 10 min."""
+        now = time.time()
+        hit = self.__class__._magnet_cache.get(pair)
+        if hit and now - hit[1] < 600:
+            return hit[0]
+        out: list[dict] = []
+        try:
+            import pandas as _pd
+            from event_pipeline.key_levels import detect_magnet_levels
+            # Lower threshold than the 'major level' default — binanceus only gives
+            # ~6 weeks of history, so we surface the levels price is reacting to NOW.
+            # (Deep multi-year magnets need a source we cannot reach: binanceus is
+            # shallow and Binance global is geo-blocked 451.)
+            sources = [(self._sqlite_candles(pair, "1d", limit=2000), 1.3),
+                       (self._sqlite_candles(pair, "1h", limit=2000), 1.2),
+                       (self._coingecko_ohlc(pair), 1.3)]  # CoinGecko = deep MAJOR levels
+            for rows, mult in sources:
+                if len(rows) >= 40:
+                    df = _pd.DataFrame([{
+                        "date": _pd.to_datetime(r["ts"], unit="s"), "open": r["open"],
+                        "high": r["high"], "low": r["low"], "close": r["close"],
+                        "volume": r["volume"]} for r in rows])
+                    out += detect_magnet_levels(df, atr_mult=mult)
+            # merge near-duplicates (within 1.2%), keep the strongest
+            out.sort(key=lambda m: -m["strength"])
+            merged: list[dict] = []
+            for m in out:
+                if not any(abs(m["price"] - x["price"]) / max(m["price"], 1e-9) <= 0.012 for x in merged):
+                    merged.append(m)
+            out = merged[:8]
+        except Exception:
+            out = []
+        self.__class__._magnet_cache[pair] = (out, now)
+        return out
+
+    def _magnet_context(self, pair: str, price: float) -> dict:
+        """Where price sits relative to the nearest magnets — feeds the AI + a
+        caution so we don't buy straight INTO a ceiling magnet (price gets pulled
+        to it and reverses; wait for the reaction instead)."""
+        if price <= 0:
+            return {}
+        mags = self._magnet_levels(pair)
+        if not mags:
+            return {}
+        ceil = [m for m in mags if m["price"] > price and m["strength"] >= 0.5]
+        floor = [m for m in mags if m["price"] < price and m["strength"] >= 0.5]
+        nearest_ceil = min(ceil, key=lambda m: m["price"]) if ceil else None
+        nearest_floor = max(floor, key=lambda m: m["price"]) if floor else None
+        ctx = {"nearest_ceiling": nearest_ceil, "nearest_floor": nearest_floor}
+        # Trap guard: a strong ceiling magnet just overhead (<2.5%) means a long is
+        # likely to run into it and reverse — flag it so we wait for confirmation.
+        if nearest_ceil and (nearest_ceil["price"] - price) / price <= 0.025:
+            ctx["approaching_ceiling_magnet"] = round(nearest_ceil["price"], 8)
+        return ctx
+
+    _trendline_cache: dict = {}  # pair -> (ctx, ts)
+
+    def _trendline_context(self, pair: str, price: float) -> dict:
+        """Precise swing-pivot trendlines (hand-drawn channel lines) across timeframes.
+        Surfaces the best-respected rising support to buy and the resistance overhead.
+        Cached 5 min. Returns the strongest signal: buy_rising_support / at_resistance."""
+        now = time.time()
+        hit = self.__class__._trendline_cache.get(pair)
+        if hit and now - hit[1] < 300:
+            return hit[0]
+        out: dict = {}
+        try:
+            import pandas as _pd
+            from event_pipeline.key_levels import detect_trendlines
+            best = None
+            for tf in ("5m", "1h"):
+                rows = self._sqlite_candles(pair, tf, limit=200)
+                if len(rows) < 60:
+                    continue
+                df = _pd.DataFrame([{
+                    "date": _pd.to_datetime(r["ts"], unit="s"), "open": r["open"],
+                    "high": r["high"], "low": r["low"], "close": r["close"],
+                    "volume": r["volume"]} for r in rows])
+                t = detect_trendlines(df, window=150)
+                if not t or price <= 0:
+                    continue
+                sup = t.get("support")
+                res = t.get("resistance")
+                # buy a well-respected RISING support that price is sitting on
+                if (sup and sup["slope_pct"] >= 0 and sup["touches"] >= 4
+                        and abs(price - sup["price_now"]) / price <= 0.012):
+                    cand = ("buy_rising_support", tf, min(0.10, 0.04 + sup["touches"] * 0.008), t)
+                    if best is None or cand[2] > best[2]:
+                        best = cand
+                elif (res and price > res["price_now"] * 1.002
+                        and price < res["price_now"] * 1.06
+                        and res["touches"] >= 3):
+                    # Price cleared a tested resistance line — ascending triangle or
+                    # flat-top breakout. Stronger if rising support confirms the pattern.
+                    tri = (sup and sup.get("slope_pct", 0) > 0 and sup["touches"] >= 3)
+                    delta = 0.12 if tri else 0.08
+                    cand = ("resistance_breakout", tf, delta, t)
+                    if best is None or cand[2] > best[2]:
+                        best = cand
+                elif res and abs(price - res["price_now"]) / price <= 0.010 and res["touches"] >= 4:
+                    cand = ("at_resistance", tf, -0.05, t)
+                    if best is None:
+                        best = cand
+            if best:
+                out = {"signal": best[0], "timeframe": best[1], "conviction_delta": best[2],
+                       "support": best[3].get("support"), "resistance": best[3].get("resistance"),
+                       "channel": best[3].get("channel")}
+        except Exception:
+            out = {}
+        self.__class__._trendline_cache[pair] = (out, now)
+        return out
+
+    _channel_cache: dict = {}  # pair -> (channels_by_tf, ts)
+
+    def _channel_state(self, pair: str) -> dict:
+        """Trend channels for a pair across timeframes (5m/1h/1d). Cached 5 min.
+        Returns {timeframe: channel_dict}."""
+        now = time.time()
+        hit = self.__class__._channel_cache.get(pair)
+        if hit and now - hit[1] < 300:
+            return hit[0]
+        out: dict = {}
+        try:
+            import pandas as _pd
+            from event_pipeline.key_levels import detect_channel
+            for tf in ("5m", "1h", "1d"):
+                rows = self._sqlite_candles(pair, tf, limit=200)
+                if len(rows) >= 40:
+                    df = _pd.DataFrame([{
+                        "date": _pd.to_datetime(r["ts"], unit="s"), "open": r["open"],
+                        "high": r["high"], "low": r["low"], "close": r["close"],
+                        "volume": r["volume"]} for r in rows])
+                    ch = detect_channel(df)
+                    if ch:
+                        out[tf] = ch
+        except Exception:
+            out = {}
+        self.__class__._channel_cache[pair] = (out, now)
+        return out
+
+    def _channel_context(self, pair: str, price: float) -> dict:
+        """Best LONG channel signal across timeframes:
+          buy_lower_rail  — price at the lower rail of an UP channel (buy the bounce)
+          near_upper_rail — at the upper rail (resistance, size down)
+          breakout_retest — broke out up, wait for the confirmed retest (your rule)
+        Returns the strongest signal + a conviction delta."""
+        chans = self._channel_state(pair)
+        best = None
+        for tf, ch in chans.items():
+            pos = ch.get("position", 0.5)
+            if ch.get("broke_out") == "up":
+                cand = ("breakout_retest", tf, -0.04, ch)   # don't chase; wait for retest
+            elif ch.get("direction") == "up" and ch.get("broke_out") is None:
+                if pos <= 0.30:
+                    cand = ("buy_lower_rail", tf, 0.08, ch)  # the clean long
+                elif pos >= 0.80:
+                    cand = ("near_upper_rail", tf, -0.05, ch)
+                else:
+                    cand = None
+            elif ch.get("direction") == "flat" and ch.get("broke_out") is None:
+                # CHOPPY / RANGE = scalp territory: buy the range bottom, target the
+                # top, tight. Don't buy the top of a range.
+                if pos <= 0.25:
+                    cand = ("range_scalp_buy", tf, 0.07, ch)
+                elif pos >= 0.85:
+                    cand = ("range_top_avoid", tf, -0.07, ch)
+                else:
+                    cand = None
+            else:
+                cand = None
+            if cand and (best is None or abs(cand[2]) > abs(best[2])):
+                best = cand
+        if not best:
+            return {}
+        return {"signal": best[0], "timeframe": best[1], "conviction_delta": best[2],
+                "lower_rail": best[3]["lower_rail"], "upper_rail": best[3]["upper_rail"],
+                "direction": best[3]["direction"]}
+
+    _mover_cache = None  # (set_of_movers, ts)
+
+    def _mover_pairs(self) -> set:
+        """Tokens actually MOVING right now (top momentum gainers), cached 5 min.
+        Used to prioritize active opportunities over coins that are doing nothing."""
+        now = time.time()
+        c = self.__class__._mover_cache
+        if c and now - c[1] < 300:
+            return c[0]
+        try:
+            movers = {g["pair"] for g in self._treasury_gainers(10)}
+        except Exception:
+            movers = set()
+        self.__class__._mover_cache = (movers, now)
+        return movers
+
+    _sweep_cache: dict = {}  # pair -> (sweep_or_None, ts)
+
+    def _liquidity_sweep(self, pair: str) -> dict:
+        """Fresh bullish liquidity sweep (spring) on the entry timeframes — a high
+        probability reversal. Cached 3 min, only returns recent (<=3 bars) sweeps."""
+        now = time.time()
+        hit = self.__class__._sweep_cache.get(pair)
+        if hit and now - hit[1] < 180:
+            return hit[0] or {}
+        out = None
+        try:
+            import pandas as _pd
+            from event_pipeline.key_levels import detect_liquidity_sweep
+            for tf in ("5m", "1h"):
+                rows = self._sqlite_candles(pair, tf, limit=120)
+                if len(rows) >= 40:
+                    df = _pd.DataFrame([{
+                        "date": _pd.to_datetime(r["ts"], unit="s"), "open": r["open"],
+                        "high": r["high"], "low": r["low"], "close": r["close"],
+                        "volume": r["volume"]} for r in rows])
+                    sw = detect_liquidity_sweep(df)
+                    if sw and sw["bars_ago"] <= 3:
+                        out = {**sw, "timeframe": tf}
+                        break
+        except Exception:
+            out = None
+        self.__class__._sweep_cache[pair] = (out, now)
+        return out or {}
+
+    _reversal_cache: dict = {}  # pair -> (dict, ts)
+
+    def _reversal_confirms(self, pair: str) -> dict:
+        """Volume-climax + VWAP-reversion confirmations on the entry timeframes.
+        Cached 3 min. Returns {volume_climax, vwap_reversion} (each {} if none)."""
+        now = time.time()
+        hit = self.__class__._reversal_cache.get(pair)
+        if hit and now - hit[1] < 180:
+            return hit[0]
+        out = {"volume_climax": {}, "vwap_reversion": {}}
+        try:
+            import pandas as _pd
+            from event_pipeline.key_levels import detect_volume_climax, detect_vwap_reversion
+            for tf in ("5m", "1h"):
+                rows = self._sqlite_candles(pair, tf, limit=120)
+                if len(rows) < 40:
+                    continue
+                df = _pd.DataFrame([{
+                    "date": _pd.to_datetime(r["ts"], unit="s"), "open": r["open"],
+                    "high": r["high"], "low": r["low"], "close": r["close"],
+                    "volume": r["volume"]} for r in rows])
+                if not out["volume_climax"]:
+                    vc = detect_volume_climax(df)
+                    if vc and vc["bars_ago"] <= 2:
+                        out["volume_climax"] = {**vc, "timeframe": tf}
+                if not out["vwap_reversion"]:
+                    vr = detect_vwap_reversion(df)
+                    if vr:
+                        out["vwap_reversion"] = {**vr, "timeframe": tf}
+        except Exception:
+            pass
+        self.__class__._reversal_cache[pair] = (out, now)
+        return out
+
+    _event_perf_cache = None  # (dict, ts)
+
+    def _event_performance(self) -> dict:
+        """Realized win-rate + net PnL per level_type from CLOSED paper trades. This
+        is how the agent learns from its own mistakes — toxic event types surface
+        themselves. Cached 15 min."""
+        now = time.time()
+        if self._event_perf_cache and now - self._event_perf_cache[1] < 900:
+            return self._event_perf_cache[0]
+        perf: dict = {}
+        try:
+            for p in self._paper_positions():
+                if p.get("status") != "closed" or p.get("realized_pnl_usd") is None:
+                    continue
+                lt = str(p.get("level_type") or "?")
+                v = float(p.get("realized_pnl_usd") or 0.0)
+                d = perf.setdefault(lt, {"wins": 0, "losses": 0, "net": 0.0})
+                if v > 0:
+                    d["wins"] += 1
+                elif v < 0:
+                    d["losses"] += 1
+                d["net"] += v
+            for lt, d in perf.items():
+                n = d["wins"] + d["losses"]
+                d["samples"] = n
+                d["win_rate"] = (d["wins"] / n) if n else 0.0
+        except Exception:
+            perf = {}
+        self.__class__._event_perf_cache = (perf, now)
+        return perf
+
+    # Event types that are structurally WRONG for a long (longing a death cross /
+    # bearish gap) — confirmed by our own loss data (6-13% win rate).
+    # 2026-06-22: added the "longing into resistance / overbought" events
+    # (bb_upper touch, upper regression rail, approaching a pivot HIGH). Quant
+    # review found these lose as longs (bb_upper_touch 17% wr, regression_upper
+    # 25% wr, both net-negative; fingerprint labels strongly net-bearish). Tokens
+    # are substring-matched and do NOT collide with the BULLISH counterparts
+    # (bb_lower / regression_lower / pivot_low_approach), which remain good longs.
+    # Bonus: a held long getting one of these now exits at the rail (profit-take).
+    _BEARISH_LONG_EVENTS = ("cross_below", "fvg_bearish", "_bearish", "cross_under",
+                            "death_cross", "macd_cross_down", "exit_overbought",
+                            "accel_flip_down", "obv_distribution",
+                            "bb_upper", "regression_upper", "pivot_high")
+
+    def _event_quality_adjust(self, level_type: str) -> dict:
+        """Conviction adjustment + block flag for an event type, from the bearish
+        heuristic and our realized per-event performance. Returns {delta, block, why}."""
+        lt = str(level_type or "").lower()
+        if any(tok in lt for tok in self._BEARISH_LONG_EVENTS):
+            return {"delta": -0.30, "block": True, "why": f"toxic_bearish_long:{level_type}"}
+        d = self._event_performance().get(level_type)
+        if d and d.get("samples", 0) >= 8:
+            wr = d["win_rate"]
+            if wr < 0.18:
+                return {"delta": -0.22, "block": True, "why": f"proven_negative_edge:wr{wr:.0%}_n{d['samples']}"}
+            if wr < 0.30:
+                return {"delta": -0.10, "block": False, "why": f"weak_edge:wr{wr:.0%}"}
+            if wr >= 0.45:
+                return {"delta": 0.06, "block": False, "why": f"proven_edge:wr{wr:.0%}"}
+        return {"delta": 0.0, "block": False, "why": ""}
+
+    def _pair_momentum(self, pair: str) -> dict:
+        """Recent momentum for a pair (6h/24h % change) — used as both a confirmation
+        (gaining = with us) and a caution (falling = a long is counter-trend)."""
+        c1 = self._sqlite_candles(pair, "1h", limit=24)
+        if len(c1) < 6:
+            return {}
+        last = c1[-1]["close"]
+        ref6 = c1[-6]["close"]
+        ref24 = c1[0]["close"]
+        chg6 = (last - ref6) / ref6 * 100 if ref6 else 0.0
+        chg24 = (last - ref24) / ref24 * 100 if ref24 else 0.0
+        return {"chg_6h": round(chg6, 2), "chg_24h": round(chg24, 2),
+                "gaining": chg6 > 0.3 and chg24 > 0, "falling": chg6 < -2.0}
+
+    def _strategy_conviction(self, pair: str, timeframe: str, event_type: str) -> dict:
+        """Combined conviction adjustment from all active strategies."""
+        proven = self._proven_edge_boost(pair, timeframe, event_type)
+        focus = 0.03 if pair in self._FOCUS_PAIRS else (-0.02 if pair in self._NOISY_PAIRS else 0.0)
+        # Prioritize tokens that are actively moving — put capital where the action is.
+        mover = 0.05 if pair in self._mover_pairs() else 0.0
+        # Strategy 2 — golden pocket: DISABLED 2026-06-22. The fib 0.5/0.618 "edge"
+        # did NOT survive out-of-sample: realized paper trades show fib_500 -$5.95
+        # (22% win, n=18) and fib_618 -$2.72 (7% win, n=14) — among the WORST setups,
+        # not the best. The +0.05 lift was actively promoting losers. Neutralized;
+        # the AI still sees fib levels via the zone/level state, just without a thumb
+        # on the scale. (Field kept at 0.0 for trace transparency.)
+        golden = 0.0
+        stacked = self._stacked_dip_boost(pair, event_type)
+        return {"total": round(proven + focus + golden + stacked + mover, 4),
+                "proven_edge_boost": proven, "pair_focus": focus,
+                "golden_pocket": golden, "stacked_dip": stacked, "mover_boost": mover}
+
+    # ── Treasury: active capital rotation into gainers (fee/gas/slippage aware) ──
+    # Keeps idle reserve working in whatever is gaining, instead of sitting flat.
+    # BTC is treated as spendable reserve (like USDT) AND as a rotation target.
+    _TREASURY_RESERVE_SYMBOLS = ("USDT", "USDC", "DAI", "BTC", "FDUSD")
+    _TREASURY_INTERVAL = 1800  # rotate at most every 30 min
+    _treasury_last_run: float = 0.0
+    _twak_addr_cache = None     # {chain: address} from .env.twak-addresses
+    _crosschain_cache = None    # (balances, ts)
+
+    def _twak_addresses(self) -> dict:
+        """Parse the multi-chain address map (.env.twak-addresses) → {chain: address}.
+        Same keystore, one address per chain (BSC/EVM, bitcoin, solana, …). This is
+        the foundation for holding/swapping anything off BSC. Cached."""
+        if self.__class__._twak_addr_cache is not None:
+            return self.__class__._twak_addr_cache
+        import re
+        out: dict = {}
+        p = self.root / ".env.twak-addresses"
+        if p.exists():
+            cur = None
+            for line in p.read_text(errors="ignore").splitlines():
+                s = re.sub(r"[│╭╮╰╯─]", " ", line).strip()
+                m = re.match(r"Chains\s+(.+)", s)
+                if m:
+                    cur = m.group(1).strip(); continue
+                if cur and "," in s and not re.match(r"Address", s) and not re.search(r"[█▄▀]", s):
+                    cur += " " + s; continue
+                a = re.match(r"Address\s+([A-Za-z0-9]+)", s)
+                if a and cur:
+                    for ch in re.split(r"[,\s]+", cur):
+                        ch = ch.strip().lower()
+                        if ch:
+                            out[ch] = a.group(1)
+                    cur = None
+        self.__class__._twak_addr_cache = out
+        return out
+
+    def _crosschain_balances(self) -> list[dict]:
+        """Non-BSC holdings (BTC on the Bitcoin chain, …) as token dicts so they
+        show in the wallet view AND count as treasury reserve. Cached 90s."""
+        now = time.time()
+        c = self.__class__._crosschain_cache
+        if c and now - c[1] < 90:
+            return c[0]
+        out: list[dict] = []
+        addrs = self._twak_addresses()
+        btc = addrs.get("bitcoin")
+        if btc:
+            try:
+                import urllib.request as _u, json as _j
+                r = _j.loads(_u.urlopen(f"https://blockstream.info/api/address/{btc}", timeout=10).read())
+                st = r.get("chain_stats", {})
+                bal = (st.get("funded_txo_sum", 0) - st.get("spent_txo_sum", 0)) / 1e8
+                if bal > 0:
+                    px = self._latest_close_price("BTC/USDT") or 0.0
+                    out.append({"symbol": "BTC", "name": "Bitcoin (native chain)",
+                                "balance": str(bal), "totalUsd": round(bal * px, 2),
+                                "chain": "bitcoin", "address": btc})
+            except Exception:
+                pass
+        self.__class__._crosschain_cache = (out, now)
+        return out
+
+    def _daily_analysis(self, top_n: int = 12) -> dict:
+        """Rank focus + mover + catalyst coins each day by combined technical setup,
+        momentum (a sentiment proxy), and CoinGecko/CMC sentiment when available.
+        Writes the report and returns it."""
+        pairs = set(self._FOCUS_PAIRS) | set(self._mover_pairs())
+        pairs |= {"ADA/USDT", "SIREN/USDT", "PENDLE/USDT", "TON/USDT", "LINK/USDT"}
+        ranked: list[dict] = []
+        for pair in sorted(pairs):
+            try:
+                price = self._latest_close_price(pair) or self._bsc_token_price(pair)
+                if price <= 0:
+                    continue
+                tl = self._trendline_context(pair, price)
+                ch = self._channel_context(pair, price)
+                mom = self._pair_momentum(pair)
+                score = 0.0
+                notes: list[str] = []
+                if tl.get("signal") == "resistance_breakout":
+                    score += 4; notes.append(
+                        f"BREAKOUT above {tl['resistance']['price_now']:.6g} "
+                        f"(ascending triangle {tl['resistance']['touches']}t)")
+                elif tl.get("signal") == "buy_rising_support":
+                    score += 3; notes.append(f"rising support {tl['support']['price_now']}")
+                elif tl.get("signal") == "at_resistance":
+                    score -= 1; notes.append("at resistance")
+                if ch.get("signal") in ("buy_lower_rail", "range_scalp_buy"):
+                    score += 2; notes.append(ch["signal"])
+                elif ch.get("signal") == "breakout_retest":
+                    score += 1; notes.append("breakout (await retest)")
+                if mom.get("gaining"):
+                    score += 2; notes.append(f"momentum +{mom['chg_6h']}%/6h")
+                elif mom.get("falling"):
+                    score -= 2; notes.append(f"falling {mom['chg_6h']}%/6h")
+                if self._liquidity_sweep(pair):
+                    score += 2; notes.append("liquidity sweep")
+                if price < 1.0:
+                    score += 0.5; notes.append("low cost")
+                ranked.append({"pair": pair, "price": round(price, 6),
+                               "score": round(score, 1), "notes": notes,
+                               "x402_intel": None})
+            except Exception:
+                continue
+
+        # x402 sentiment pass — enrich the top candidates before final sort.
+        # Budget is shared across all pairs; cheapest-first to maximise coverage.
+        ranked.sort(key=lambda r: -r["score"])
+        cfg = self._live_auto_signal_config()
+        intel_budget = float(cfg.get("x402_intel_daily_cap_usd", 0.50))
+        intel_spent = 0.0
+        for r in ranked:
+            if intel_spent >= intel_budget:
+                break
+            if r["score"] < 1.0:  # don't pay for low-quality setups
+                break
+            try:
+                intel = self._x402_fetch_intel(r["pair"], budget_usd=0.03)
+                if not intel or intel.get("skip"):
+                    continue
+                r["x402_intel"] = intel
+                s = intel.get("sentiment", "neutral").lower()
+                n = intel.get("narrative", "")
+                si = float(intel.get("score", 0.5))
+                if s == "bullish":
+                    boost = round(si * 2.0, 1)   # up to +2.0
+                    r["score"] = round(r["score"] + boost, 1)
+                    r["notes"].append(f"x402_bullish:{intel['source']}(+{boost})")
+                elif s == "bearish":
+                    cut = round(si * 2.0, 1)
+                    r["score"] = round(r["score"] - cut, 1)
+                    r["notes"].append(f"x402_bearish:{intel['source']}(-{cut})")
+                elif n:
+                    r["notes"].append(f"x402_neutral:{intel['source']}")
+                intel_spent += float(intel.get("cost_usd", 0.03))
+            except Exception:
+                continue
+
+        ranked.sort(key=lambda r: -r["score"])
+        report = {
+            "generated_at": int(time.time()),
+            "ranked": ranked[:top_n],
+            "x402_intel_spent_usd": round(intel_spent, 4),
+        }
+        try:
+            (self.agent_dir / "daily_analysis.json").write_text(json.dumps(report, indent=2))
+        except Exception:
+            pass
+        # Telegram digest of the top setups.
+        top = [r for r in ranked if r["score"] >= 3][:6]
+        if top:
+            lines = ["📊 Daily coin analysis (top setups):"]
+            for r in top:
+                lines.append(f"• {r['pair']} ${r['price']} [{r['score']}] — {', '.join(r['notes'][:3])}")
+            if intel_spent > 0:
+                lines.append(f"(x402 intel: ${intel_spent:.3f} spent)")
+            self._notify_telegram("\n".join(lines))
+        return report
+
+    def _notify_telegram(self, text: str) -> bool:
+        """Best-effort Telegram push (reuses the watchdog's env/.env credentials)."""
+        try:
+            import sys as _sys
+            _sys.path.insert(0, str(self.root / "scripts"))
+            import run_service_watchdog as _wd
+            return _wd._send_telegram(text)
+        except Exception:
+            return False
+
+    def _treasury_reserve_usd(self) -> float:
+        """Idle reserve value in USD: stablecoins at par + BTC at the live mark
+        (BTC is spendable reserve, treated like USDT)."""
+        try:
+            port = self.wallet_portfolio()
+        except Exception:
+            return 0.0
+        total = 0.0
+        for t in (port.get("tokens") or []):
+            sym = str(t.get("symbol", "")).upper()
+            bal = float(t.get("balance") or 0.0)
+            if sym in ("USDT", "USDC", "DAI", "FDUSD"):
+                total += bal
+            elif sym == "BTC":
+                total += bal * (self._latest_close_price("BTC/USDT") or 0.0)
+        return round(total, 2)
+
+    def _treasury_gainers(self, top_n: int = 6) -> list[dict]:
+        """Rank tradeable coins by how much they are GAINING now (1h momentum,
+        blended 6h/24h), so the treasury rotates into strength."""
+        pairs = (self._competition_pair_whitelist() or [])[:80]
+        out = []
+        for pair in pairs:
+            c1 = self._sqlite_candles(pair, "1h", limit=24)
+            if len(c1) < 6:
+                continue
+            last = c1[-1]["close"]
+            ref6 = c1[-6]["close"]
+            ref24 = c1[0]["close"]
+            chg6 = (last - ref6) / ref6 if ref6 else 0.0
+            chg24 = (last - ref24) / ref24 if ref24 else 0.0
+            score = chg6 * 0.6 + chg24 * 0.4
+            if score > 0.003:  # meaningfully gaining (>0.3% blended)
+                out.append({"pair": pair, "score": round(score, 4),
+                            "chg_6h": round(chg6 * 100, 2), "chg_24h": round(chg24 * 100, 2)})
+        out.sort(key=lambda x: -x["score"])
+        return out[:top_n]
+
+    def _treasury_deployable_usd(self) -> float:
+        """Reserve actually spendable on BSC right now (the entry path swaps BSC
+        USDT). Cross-chain BTC is reserve VALUE but must be bridged before it can
+        deploy, so it is excluded here."""
+        try:
+            port = self.wallet_portfolio()
+        except Exception:
+            return 0.0
+        total = 0.0
+        for t in (port.get("tokens") or []):
+            if str(t.get("chain", "")).lower() in ("bitcoin", "solana", "litecoin", "dogecoin"):
+                continue  # off-BSC — not directly spendable by the BSC entry path
+            if str(t.get("symbol", "")).upper() in ("USDT", "USDC", "DAI", "FDUSD"):
+                total += float(t.get("balance") or 0.0)
+        return round(total, 2)
+
+    def treasury_status(self) -> dict:
+        """Visibility: total reserve, BSC-deployable reserve, and the gainers."""
+        return {
+            "enabled": bool(self._live_auto_signal_config().get("treasury_enabled", False)),
+            "reserve_usd": self._treasury_reserve_usd(),            # total incl cross-chain BTC
+            "deployable_usd": self._treasury_deployable_usd(),      # spendable on BSC now
+            "gainers": self._treasury_gainers(),
+            "last_run": int(self.__class__._treasury_last_run),
+        }
+
+    def _create_treasury_signal(self, pair: str, score: float) -> None:
+        """Inject a momentum signal so the rotation runs the FULL safe pipeline
+        (confluence + AI + fee/slippage guard + risk), not a raw swap."""
+        from event_pipeline.market_structure.schema import ensure_schema, open_db, transaction
+        sid = uuid.uuid4().hex[:16]
+        conf = min(0.85, 0.55 + float(score))
+        conn = open_db(self.market_structure_db)
+        try:
+            ensure_schema(conn)
+            with transaction(conn):
+                conn.execute(
+                    """INSERT OR IGNORE INTO pending_signals
+                       (signal_id, pair, timeframe, direction, confidence,
+                        level_type, entry_type, generated_at)
+                       VALUES (?,?,?,?,?,?,?,?)""",
+                    (sid, pair, "1h", "long", conf, "momentum", "treasury_rotation", int(time.time())),
+                )
+        finally:
+            conn.close()
+
+    def _treasury_rotate(self) -> None:
+        """Active mover: when idle reserve exists and capacity is free, route it into
+        the top gaining coin we do not already hold. Every move goes through the
+        normal dispatch, so the fee/slippage guard and risk limits still apply."""
+        if not self._live_auto_signal_config().get("treasury_enabled", False):
+            return
+        now = time.time()
+        if now - self.__class__._treasury_last_run < self._TREASURY_INTERVAL:
+            return
+        self.__class__._treasury_last_run = now
+        cfg = self._live_auto_signal_config()
+        notional = float(cfg.get("notional_usd", 20.0))
+        # Gate on what is actually spendable on BSC — cross-chain BTC must be
+        # bridged before it can be deployed, so it does not count here.
+        reserve = self._treasury_deployable_usd()
+        if reserve < notional + 2.0:   # keep a small buffer
+            return
+        active = [p for p in self._live_positions() if p.get("status") in ("open", "pending")]
+        if len(active) >= int(cfg.get("max_open_auto", 2)):
+            return
+        held = {p.get("pair") for p in active}
+        for g in self._treasury_gainers():
+            if g["pair"] in held:
+                continue
+            self._create_treasury_signal(g["pair"], g["score"])
+            self._append_live_event("treasury_rotation", {
+                "pair": g["pair"], "score": g["score"], "chg_24h": g["chg_24h"],
+                "reserve_usd": reserve,
+            })
+            self._notify_telegram(
+                f"💰 TwakAI treasury: rotating into {g['pair']} "
+                f"(+{g['chg_24h']}% 24h, reserve ${reserve:.0f})")
+            return  # one rotation per cycle
+
+    # ── Cross-chain auto-bridge (performance-gated) ─────────────────────────────
+    # TWAK bridges EVM chains + Solana only (NOT native Bitcoin). When the agent is
+    # proven (realized win rate >= threshold), it may pull off-BSC funds onto BSC so
+    # the capital can trade. Bitcoin holdings need an external route (CEX/bridge).
+    _BRIDGEABLE_CHAINS = ("ethereum", "arbitrum", "optimism", "polygon", "base",
+                          "avalanche", "solana")  # TWAK-supported sources, BSC-target
+    _auto_bridge_last_run: float = 0.0
+    _AUTO_BRIDGE_INTERVAL = 3600  # at most hourly
+
+    def _realized_win_rate(self) -> dict:
+        """Realized win rate across closed positions (live preferred; blends paper
+        when live samples are thin). Drives the auto-bridge gate + dashboard."""
+        live = [p for p in self._live_positions()
+                if p.get("status") == "closed" and p.get("realized_pnl_usd") is not None]
+        src = live
+        if len(live) < 10:
+            paper = [p for p in self._paper_positions()
+                     if p.get("status") == "closed" and p.get("realized_pnl_usd") is not None]
+            src = live + paper
+        if not src:
+            return {"rate": 0.0, "samples": 0, "wins": 0}
+        wins = sum(1 for p in src if float(p.get("realized_pnl_usd") or 0) > 0)
+        return {"rate": round(wins / len(src), 4), "samples": len(src), "wins": wins}
+
+    def _auto_bridge_evaluate(self) -> None:
+        """Performance-gated: once realized win rate clears the threshold, pull up to
+        max_bridge_pct of any BRIDGEABLE off-BSC funds onto BSC (TWAK cross-chain).
+        Inert today — there are no funds on bridgeable chains, and BTC (Bitcoin)
+        cannot be bridged by TWAK. Throttled, telegram-notified."""
+        cfg = self._live_auto_signal_config()
+        if not cfg.get("auto_bridge_enabled", False):
+            return
+        now = time.time()
+        if now - self.__class__._auto_bridge_last_run < self._AUTO_BRIDGE_INTERVAL:
+            return
+        self.__class__._auto_bridge_last_run = now
+        wr = self._realized_win_rate()
+        threshold = float(cfg.get("auto_bridge_win_rate", 0.70))
+        if wr["samples"] < 20 or wr["rate"] < threshold:
+            return  # not proven yet — do not move cross-chain capital
+        max_pct = float(cfg.get("auto_bridge_max_pct", 0.95))
+        # Find bridgeable off-BSC holdings (excludes Bitcoin, which TWAK can't move).
+        try:
+            xc = self._crosschain_balances()
+        except Exception:
+            xc = []
+        bridgeable = [t for t in xc if str(t.get("chain", "")).lower() in self._BRIDGEABLE_CHAINS
+                      and float(t.get("totalUsd") or 0) >= 10.0]
+        if not bridgeable:
+            return  # nothing the agent is allowed/able to bridge
+        for t in bridgeable:
+            usd = float(t.get("totalUsd") or 0) * max_pct
+            self._notify_telegram(
+                f"🌉 TwakAI auto-bridge: win rate {wr['rate']:.0%} over {wr['samples']} — "
+                f"bridging ~${usd:.0f} {t.get('symbol')} from {t.get('chain')} to BSC")
+            self._append_live_event("auto_bridge", {
+                "from_chain": t.get("chain"), "symbol": t.get("symbol"),
+                "usd": round(usd, 2), "win_rate": wr["rate"]})
+            # Execution via TWAK cross-chain swap to USDT-on-BSC would go here, gated
+            # by the same fee/slippage guard. Left as a notify-only step until there
+            # are real bridgeable funds to validate against.
+            return
+
+    _proven_edge_cache: dict = {}  # (pair,tf,event) -> (boost, ts)
+
+    def _proven_edge_boost(self, pair: str, timeframe: str, event_type: str) -> float:
+        """Conviction bonus for a setup whose own history shows a strong bullish edge.
+        This is how the measured winners (sma_cross_below dip reversion, fib_500/618
+        and regression_lower bounces) actually convert into trades instead of being
+        scored and skipped. Scaled by edge x sample sufficiency, capped at 0.15.
+        Cached 10 min per key."""
+        if not event_type:
+            return 0.0
+        key = (pair, timeframe, event_type)
+        hit = self.__class__._proven_edge_cache.get(key)
+        if hit and time.time() - hit[1] < 600:
+            return hit[0]
+        boost = 0.0
+        try:
+            from event_pipeline.market_structure.schema import open_db
+            from event_pipeline.market_structure.fingerprint import get_fingerprint
+            conn = open_db(self.market_structure_db)
+            try:
+                fp = get_fingerprint(conn, pair, timeframe, event_type)
+            finally:
+                conn.close()
+            # edge here is the signed deviation among DECISIVE trades (choppy already
+            # excluded), so 0.18 already means ~68% directional accuracy when it acts.
+            if fp is not None and fp.sample_count >= 40 and fp.directional_edge >= 0.18:
+                suff = min(fp.sample_count / 100.0, 1.0)
+                boost = round(min(0.15, fp.directional_edge * suff * 0.35), 4)
+        except Exception:
+            boost = 0.0
+        self.__class__._proven_edge_cache[key] = (boost, time.time())
+        return boost
+
     _btc_regime_cache = None  # (regime, ts) — class-level, 5 min TTL
 
     def _btc_regime(self) -> str:
@@ -6280,6 +8310,15 @@ class TradingLab:
         except Exception:
             pass
 
+        closes_by_tf = {}
+        for _tf in ("1m", "5m", "1h", "1d", "1w"):
+            _rows = self._sqlite_candles(pair, _tf, limit=120)
+            if _rows:
+                closes_by_tf[_tf] = [r["close"] for r in _rows]
+        if closes_1h:
+            closes_by_tf["1h"] = list(closes_1h)
+        if closes_4h:
+            closes_by_tf["4h"] = list(closes_4h)
         result = ConfluenceEngine().evaluate(
             pair=pair,
             current_price=current_price,
@@ -6290,6 +8329,7 @@ class TradingLab:
             candles=candles,
             closes_1h=closes_1h,
             closes_4h=closes_4h,
+            closes_by_tf=closes_by_tf,
             attribution_rows=attribution,
             timeframe=timeframe,
             data_age_s=data_age_s,

@@ -99,6 +99,10 @@ class PassportStore:
         strategy_votes: list | None = None,
         market_inputs: list | None = None,
         portfolio_before: dict | None = None,
+        risk_status: str = "pending",
+        twak_status: str = "pending",
+        bsc_status: str = "pending",
+        pnl_status: str = "open",
     ) -> dict:
         """Create a new passport and return its dict."""
         now = int(time.time())
@@ -112,10 +116,10 @@ class PassportStore:
             "chain": chain,
             "route_action": route_action,
             "route_reason": route_reason,
-            "risk_status": "pending",
-            "twak_status": "pending",
-            "bsc_status": "pending",
-            "pnl_status": "open",
+            "risk_status": risk_status,
+            "twak_status": twak_status,
+            "bsc_status": bsc_status,
+            "pnl_status": pnl_status,
             "market_inputs": market_inputs or [],
             "fingerprint_match": fingerprint_match or {},
             "strategy_votes": strategy_votes or [],

@@ -83,6 +83,42 @@ def bollinger(
     return middle, upper, lower, bandwidth
 
 
+def macd(close: np.ndarray, fast: int = 12, slow: int = 26, signal: int = 9):
+    """MACD line (EMA fast - EMA slow) + signal line (EMA of MACD). Returns
+    (macd_line, signal_line). NaN over the warmup."""
+    macd_line = ema(close, fast) - ema(close, slow)
+    filled = np.nan_to_num(macd_line, nan=0.0)
+    signal_line = ema(filled, signal)
+    signal_line[: slow + signal] = np.nan
+    return macd_line, signal_line
+
+
+def awesome_oscillator(high: np.ndarray, low: np.ndarray) -> np.ndarray:
+    """AO = SMA5(median) - SMA34(median), median = (high+low)/2."""
+    median = (high + low) / 2.0
+    return sma(median, 5) - sma(median, 34)
+
+
+def accelerator_oscillator(high: np.ndarray, low: np.ndarray) -> np.ndarray:
+    """AC = AO - SMA5(AO). A red→green flip near zero (crossing up through 0) is an
+    early trend-change tell."""
+    ao = awesome_oscillator(high, low)
+    return ao - sma(np.nan_to_num(ao, nan=0.0), 5)
+
+
+def obv(close: np.ndarray, volume: np.ndarray) -> np.ndarray:
+    """On-Balance Volume: cumulative volume, added on up closes, subtracted on down."""
+    result = np.zeros(len(close), dtype=float)
+    for i in range(1, len(close)):
+        if close[i] > close[i - 1]:
+            result[i] = result[i - 1] + volume[i]
+        elif close[i] < close[i - 1]:
+            result[i] = result[i - 1] - volume[i]
+        else:
+            result[i] = result[i - 1]
+    return result
+
+
 def vwap_session(
     high: np.ndarray,
     low: np.ndarray,

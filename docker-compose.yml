@@ -297,6 +297,12 @@ services:
     profiles: ["signals"]
     restart: unless-stopped
     working_dir: /workspace
+    environment:
+      # The host night-watch service is the SOLE authoritative signal dispatcher /
+      # live stop-checker. This container must NOT run them: 127.0.0.1:5434 here is
+      # the container's own loopback (live-db is unreachable), so its dispatcher
+      # burned every live signal as 'error' and double-ran against night-watch.
+      - TWAKAI_SIGNAL_DISPATCH=0
     volumes:
       - ".:/workspace"
     depends_on:

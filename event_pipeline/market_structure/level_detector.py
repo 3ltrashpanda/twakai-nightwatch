@@ -18,10 +18,13 @@ import numpy as np
 import pandas as pd
 
 from .indicators import (
+    accelerator_oscillator,
     atr,
     bollinger,
     ema,
     linear_regression_channel,
+    macd,
+    obv,
     pivot_levels,
     regime,
     rsi,
@@ -230,8 +233,13 @@ def compute_indicators(df: pd.DataFrame) -> dict[str, np.ndarray]:
     s200 = sma(c, 200)
     e21 = ema(c, 21)
     e55 = ema(c, 55)
+    e50 = ema(c, 50)
+    e200 = ema(c, 200)
     atr14 = atr(h, lo, c, 14)
     rsi14 = rsi(c, 14)
+    macd_line, macd_sig = macd(c)
+    ac = accelerator_oscillator(h, lo)
+    obv_arr = obv(c, v)
     bb_mid, bb_up, bb_lo, bb_bw = bollinger(c, 20)
     reg_mid, reg_up, reg_lo = linear_regression_channel(c, 50)
     ph, pl = pivot_levels(h, lo, lookback=10)
@@ -289,8 +297,9 @@ def compute_indicators(df: pd.DataFrame) -> dict[str, np.ndarray]:
 
     return {
         "sma_20": s20, "sma_50": s50, "sma_200": s200,
-        "ema_21": e21, "ema_55": e55,
+        "ema_21": e21, "ema_55": e55, "ema_50": e50, "ema_200": e200,
         "atr14": atr14, "rsi14": rsi14,
+        "macd": macd_line, "macd_signal": macd_sig, "ac": ac, "obv": obv_arr,
         "bb_up": bb_up, "bb_lo": bb_lo, "bb_bw": bb_bw,
         "reg_up": reg_up, "reg_lo": reg_lo,
         "pivot_high": ph, "pivot_low": pl,
@@ -414,6 +423,64 @@ def detect_touches_at(
             _touch(f"sma_cross_below_{period}", lv)
         elif _fresh_approach(close, high, low, prev_close, prev_high, prev_low, lv, prox):
             _touch(f"sma_approach_{period}", lv)
+
+    # --- EMA 50/200 golden / death cross ---
+    e50, e200 = val("ema_50"), val("ema_200")
+    pe50, pe200 = _prev_val("ema_50"), _prev_val("ema_200")
+    if None not in (e50, e200, pe50, pe200):
+        if pe50 <= pe200 and e50 > e200:
+            _touch("ema_golden_cross_50_200", e50)
+        elif pe50 >= pe200 and e50 < e200:
+            _touch("ema_death_cross_50_200", e50)
+
+    # --- RSI extreme exits (momentum turning out of an extreme) ---
+    rc, rp = val("rsi14"), _prev_val("rsi14")
+    if rc is not None and rp is not None:
+        if rp <= 30.0 < rc:
+            _touch("rsi_exit_oversold", close)
+        elif rp >= 70.0 > rc:
+            _touch("rsi_exit_overbought", close)
+
+    # --- MACD signal-line cross ---
+    m, ms = val("macd"), val("macd_signal")
+    pm, pms = _prev_val("macd"), _prev_val("macd_signal")
+    if None not in (m, ms, pm, pms):
+        if pm <= pms and m > ms:
+            _touch("macd_cross_up", close)
+        elif pm >= pms and m < ms:
+            _touch("macd_cross_down", close)
+
+    # --- Breakout bar: a green candle whose body is >= 3x the avg body of the prior 5 ---
+    cur_open = float(row["open"])
+    if close > cur_open and i >= 6:
+        body = close - cur_open
+        prev_bodies = [abs(float(df.iloc[i - k]["close"]) - float(df.iloc[i - k]["open"]))
+                       for k in range(1, 6)]
+        avg_body = sum(prev_bodies) / len(prev_bodies)
+        if avg_body > 0 and body >= 3.0 * avg_body:
+            _touch("breakout_bar", close)
+
+    # --- Accelerator Oscillator flip (red→green through zero = early trend change) ---
+    acc, pacc = val("ac"), _prev_val("ac")
+    if acc is not None and pacc is not None:
+        if pacc <= 0 < acc:
+            _touch("accel_flip_up", close)
+        elif pacc >= 0 > acc:
+            _touch("accel_flip_down", close)
+
+    # --- OBV divergence: flat/down price + rising OBV = accumulation; up price +
+    # falling OBV = distribution (the pump is a fakeout). ---
+    obv_a = indicators["obv"]
+    if i >= 10:
+        c0 = float(df.iloc[i - 10]["close"])
+        price_chg = (close - c0) / c0 if c0 > 0 else 0.0
+        obv_win = obv_a[i - 10:i + 1]
+        obv_rng = max(float(np.max(np.abs(obv_win))), 1.0)
+        obv_chg = (obv_a[i] - obv_a[i - 10]) / obv_rng
+        if abs(price_chg) < 0.01 and obv_chg > 0.30:
+            _touch("obv_accumulation", close)
+        elif price_chg > 0.02 and obv_chg < -0.30:
+            _touch("obv_distribution", close)
 
     # --- EMA fresh approaches ---
     for period, key in [(21, "ema_21"), (55, "ema_55")]:
@@ -612,5 +679,77 @@ def detect_touches_at(
                     if _fresh_approach(close, high, low, prev_close, prev_high, prev_low, ob_level, 0.006):
                         _touch("ob_bearish", ob_level)
                     break
+
+    # ════════════════════════════════════════════════════════════════════════════
+    # Extended strategy events — broaden the router's opportunity set. The historical
+    # edge review showed MEAN-REVERSION / oversold-bounce setups carry the positive
+    # bullish edge here; momentum-up crosses are added too (operator request) and the
+    # router's edge gate weights each by its own realised reaction history over time.
+    # ════════════════════════════════════════════════════════════════════════════
+    e21v, e55v = val("ema_21"), val("ema_55")
+    pe21v, pe55v = _prev_val("ema_21"), _prev_val("ema_55")
+
+    # 1/2. EMA 21×55 cross + its mean-reversion (pullback) counterpart.
+    if None not in (e21v, e55v, pe21v, pe55v):
+        if pe21v <= pe55v and e21v > e55v:
+            _touch("ema_cross_21_55", e21v)            # momentum up
+        elif pe21v >= pe55v and e21v < e55v:
+            _touch("ema_cross_under_21_55", e21v)       # pullback
+
+    # 3. Bullish trend stack freshly formed: 21 > 55 > 200.
+    e200v = val("ema_200")
+    if None not in (e21v, e55v, e200v) and e21v > e55v > e200v:
+        if not (None not in (pe21v, pe55v) and pe21v > pe55v):   # 21>55 is the NEW leg
+            _touch("ema_bull_stack", e21v)
+
+    # 4. RSI deep-oversold cross (<20 washout) — capitulation bounce family.
+    if rc is not None and rp is not None and rp >= 20.0 > rc:
+        _touch("rsi_deep_oversold", close)
+    # 5. RSI reclaims the 50 midline from below.
+    if rc is not None and rp is not None and rp < 50.0 <= rc:
+        _touch("rsi_cross_50_up", close)
+
+    # 6. MACD line crosses ABOVE zero (trend flip up).
+    if m is not None and pm is not None and pm <= 0.0 < m:
+        _touch("macd_zero_cross_up", close)
+
+    # 7. Bollinger lower-band reclaim: prior close below the band, now back inside =
+    #    failed breakdown / spring (high-conviction mean-reversion long).
+    if bb_l is not None:
+        prev_bb_l = _prev_val("bb_lo")
+        if prev_bb_l is not None and prev_close < prev_bb_l and close > bb_l:
+            _touch("bb_lower_reclaim", bb_l)
+
+    # 8. Volume-climax low: heavy-volume down candle at a fresh ~20-bar low =
+    #    seller exhaustion / capitulation bottom.
+    if vol_ratio >= 3.0 and close < curr_open and i >= 20:
+        recent_low = float(df["low"].iloc[i - 20:i].min())
+        if low <= recent_low:
+            _touch("volume_climax_low", close)
+
+    # 9/10. Bullish divergence (~14-bar): price makes a LOWER low while RSI / MACD make
+    #       a HIGHER low = hidden accumulation, reversal precursor.
+    if i >= 14:
+        prior_low = float(df["low"].iloc[i - 14:i].min())
+        if low <= prior_low:
+            rsi_prior = (float(indicators["rsi14"][i - 14])
+                         if not np.isnan(indicators["rsi14"][i - 14]) else None)
+            if rc is not None and rsi_prior is not None and rc > rsi_prior and rc < 45:
+                _touch("rsi_bullish_divergence", close)
+            macd_prior = (float(indicators["macd"][i - 14])
+                          if not np.isnan(indicators["macd"][i - 14]) else None)
+            if m is not None and macd_prior is not None and m > macd_prior and m < 0:
+                _touch("macd_bullish_divergence", close)
+
+    # 11. Higher-low reversal: latest swing low prints ABOVE the prior swing low.
+    if i >= 2 and atr_val > 1e-6:
+        recent_pls = [float(pl_arr[i - off]) for off in range(1, min(60, i + 1))
+                      if not np.isnan(pl_arr[i - off])]
+        if len(recent_pls) >= 2 and recent_pls[0] > recent_pls[1] and close > prev_close:
+            _touch("higher_low", recent_pls[0])
+
+    # 12. VWAP reclaim from below (intraday momentum shift up).
+    if vwap_val is not None and prev_close < vwap_val <= close:
+        _touch("vwap_reclaim", vwap_val)
 
     return touches

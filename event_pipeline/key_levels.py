@@ -11,13 +11,22 @@ import pandas as pd
 
 
 TIMEFRAME_RULES = {
-    "5m": ("5min", 1.0, 2, 0.0020),
+    "5m": ("5min", 1.0, 2, 0.0020),   # loaded for volume-liquidity only; excluded from zone candidates
     "1h": ("1h", 2.5, 2, 0.0030),
     "4h": ("4h", 4.5, 2, 0.0040),
     "1d": ("1D", 7.5, 1, 0.0060),
     "1w": ("1W-MON", 11.0, 1, 0.0100),
+    "1mo": ("MS", 14.0, 1, 0.0140),   # calendar-month candles; highest weight
 }
 SOURCE_ROW_LIMITS = {"5m": 12000, "1h": 18000}
+
+# Timeframes used for zone candidate generation (no intraday noise).
+# 5m is explicitly excluded — it produces too many low-quality pivot points.
+ZONE_TIMEFRAMES = {"1h", "4h", "1d", "1w", "1mo"}
+
+# Classification thresholds.  A zone is "major" when any member timeframe is
+# at or above the daily level — these are institutional / multi-day levels.
+MAJOR_TIMEFRAMES = {"1d", "1w", "1mo"}
 
 # ── Alert-quality gates (Phase 1: candle body + volume + divergence) ──────────
 MIN_BODY_PCT = 0.25         # reaction candle must have a real body (not a doji/wick)
@@ -67,6 +76,343 @@ def _bullish_divergence(close: np.ndarray, lookback: int = 16) -> bool:
     return bool(w[recent_i] < w[earlier_i] and rw[recent_i] > rw[earlier_i] + 1.0)
 
 
+def detect_magnet_levels(frame: pd.DataFrame, *, atr_mult: float = 1.8,
+                         reversal_loc: float = 0.45, min_touches: int = 2,
+                         tol_pct: float = 0.012) -> list[dict]:
+    """Find MAGNET levels: prices where candles made a sharp EXTENSION (a wick far
+    beyond the body, large vs ATR) and then REVERSED (closed back through), and where
+    that happened repeatedly. These are the high-importance reaction zones price gets
+    pulled toward — like ETH's ~1500 area (sharp wicks down, big rejection, revisited).
+
+    Returns magnets sorted by strength: each is {price, lower, upper, touches,
+    avg_extension, last_ts, strength, side} where side is 'floor' (rejections from
+    below) or 'ceiling' (rejections from above) or 'both'.
+    """
+    df = normalize_ohlcv(frame)
+    if len(df) < 40:
+        return []
+    o = df["open"].to_numpy(float); h = df["high"].to_numpy(float)
+    l = df["low"].to_numpy(float); c = df["close"].to_numpy(float)
+    v = df["volume"].to_numpy(float)
+    ts = (df["date"].astype("int64") // 10**9).to_numpy()
+    tr = np.maximum(h[1:] - l[1:], np.maximum(np.abs(h[1:] - c[:-1]), np.abs(l[1:] - c[:-1])))
+    atr = pd.Series(np.concatenate([[np.nan], tr])).rolling(14, min_periods=5).mean().to_numpy()
+
+    pts = []  # (price, extension_mag, volume, ts, side)
+    for i in range(15, len(df)):
+        a = atr[i]
+        if not (a > 0):
+            continue
+        rng = max(h[i] - l[i], 1e-12)
+        upper_wick = h[i] - max(o[i], c[i])
+        lower_wick = min(o[i], c[i]) - l[i]
+        close_loc = (c[i] - l[i]) / rng  # 0=closed at low, 1=closed at high
+        # Sharp UP extension that was rejected (closed in the lower portion) → magnet at the high (a ceiling).
+        if upper_wick > a * atr_mult and close_loc < reversal_loc:
+            pts.append((float(h[i]), upper_wick / a, float(v[i]), int(ts[i]), "ceiling"))
+        # Sharp DOWN extension that was rejected (closed in the upper portion) → magnet at the low (a floor).
+        if lower_wick > a * atr_mult and close_loc > (1.0 - reversal_loc):
+            pts.append((float(l[i]), lower_wick / a, float(v[i]), int(ts[i]), "floor"))
+
+    # Swing-pivot reversals: a local extreme that price then moved sharply AWAY from
+    # over the following bars. This catches MULTI-candle reversal levels (the ETH
+    # ~1500 swing low that bounced to ~5000) that a single-candle wick test misses.
+    k = 3
+    for i in range(k, len(df) - k):
+        a = atr[i]
+        if not (a > 0):
+            continue
+        if l[i] == float(np.min(l[i - k:i + k + 1])):
+            bounce = (float(np.max(c[i:i + k + 1])) - l[i]) / a
+            if bounce >= 2.5:
+                pts.append((float(l[i]), bounce, float(v[i]), int(ts[i]), "floor"))
+        if h[i] == float(np.max(h[i - k:i + k + 1])):
+            drop = (h[i] - float(np.min(c[i:i + k + 1]))) / a
+            if drop >= 2.5:
+                pts.append((float(h[i]), drop, float(v[i]), int(ts[i]), "ceiling"))
+    if not pts:
+        return []
+
+    pts.sort(key=lambda p: p[0])
+    now = int(time.time())
+    vol_med = float(np.median([p[2] for p in pts])) or 1.0
+    span = max(60 * 86400, (now - min(p[3] for p in pts)) or 1)  # recency horizon
+    clusters: list[list] = []
+    for p in pts:
+        if clusters and abs(p[0] - clusters[-1][0][0]) / max(p[0], 1e-9) <= tol_pct:
+            clusters[-1].append(p)
+        else:
+            clusters.append([p])
+
+    magnets = []
+    for cl in clusters:
+        # Keep repeated reactions (>=min_touches) OR a single VIOLENT reversal — a
+        # giant engulfing/wick at a level (extension >= 3x ATR) is high-importance
+        # by itself, like ETH's ~1500 sharp rejection.
+        if len(cl) < min_touches and not (len(cl) >= 1 and max(p[1] for p in cl) >= 3.0):
+            continue
+        prices = [p[0] for p in cl]
+        center = sum(prices) / len(prices)
+        avg_ext = sum(p[1] for p in cl) / len(cl)
+        last_ts = max(p[3] for p in cl)
+        sides = {p[4] for p in cl}
+        recency = max(0.2, 1.0 - (now - last_ts) / span)        # newer reactions weigh more
+        vol_rel = min(2.0, (sum(p[2] for p in cl) / len(cl)) / vol_med)
+        # strength: how many times, how violent the rejections, how recent, how heavy.
+        strength = float(round(min(1.0, (len(cl) / 5.0) * 0.4 + min(avg_ext / 4.0, 1.0) * 0.3
+                                   + recency * 0.2 + (vol_rel / 2.0) * 0.1), 4))
+        magnets.append({
+            "price": round(center, 10),
+            "lower": round(min(prices), 10), "upper": round(max(prices), 10),
+            "touches": len(cl), "avg_extension": round(avg_ext, 2),
+            "last_ts": last_ts, "strength": strength,
+            "side": "both" if len(sides) > 1 else next(iter(sides)),
+        })
+    magnets.sort(key=lambda m: -m["strength"])
+    return magnets
+
+
+def detect_channel(frame: pd.DataFrame, *, window: int = 90, min_touches: int = 2,
+                   min_containment: float = 0.80) -> "dict | None":
+    """Detect a parallel price CHANNEL (trend channel) over the recent window — the
+    eth-channel pattern: price riding between two parallel rails. Fits a regression
+    midline, builds robust parallel upper/lower rails, validates with rail touches
+    and price containment. Returns the channel dict or None.
+
+    Keys: direction (up/down/flat), slope_pct_per_bar, upper_rail, lower_rail, mid,
+    width_pct, touches_upper, touches_lower, r_squared, position (0=at lower rail,
+    1=at upper rail), broke_out ('up'/'down'/None).
+    """
+    df = normalize_ohlcv(frame)
+    n = min(window, len(df))
+    if n < 30:
+        return None
+    seg = df.iloc[-n:]
+    high = seg["high"].to_numpy(float)
+    low = seg["low"].to_numpy(float)
+    close = seg["close"].to_numpy(float)
+    x = np.arange(n, dtype=float)
+    slope, intercept = np.polyfit(x, close, 1)
+    mid = slope * x + intercept
+    ss_res = float(np.sum((close - mid) ** 2))
+    ss_tot = float(np.sum((close - close.mean()) ** 2))
+    r2 = 1.0 - ss_res / ss_tot if ss_tot > 0 else 0.0
+    # Robust rails: 88th-percentile deviation (contains most price, ignores 1 outlier wick).
+    up_dev = float(np.percentile(high - mid, 88))
+    dn_dev = float(np.percentile(mid - low, 88))
+    if up_dev <= 0 or dn_dev <= 0:
+        return None
+    upper = mid + up_dev
+    lower = mid - dn_dev
+    width = up_dev + dn_dev
+    mean_px = float(close.mean()) or 1.0
+    width_pct = width / mean_px * 100
+    if not (1.0 <= width_pct <= 40.0):           # too tight = noise, too wide = not a channel
+        return None
+    tol = width * 0.20
+    touches_upper = int(np.sum(high >= upper - tol))
+    touches_lower = int(np.sum(low <= lower + tol))
+    if touches_upper < min_touches or touches_lower < min_touches:
+        return None
+    contained = float(np.mean((close >= lower - tol) & (close <= upper + tol)))
+    if contained < min_containment:
+        return None
+    cur = close[-1]
+    cu, cl = upper[-1], lower[-1]
+    pos = (cur - cl) / (cu - cl) if cu > cl else 0.5
+    broke_out = "up" if cur > cu + tol else ("down" if cur < cl - tol else None)
+    direction = "up" if slope > 0 and r2 > 0.15 else ("down" if slope < 0 and r2 > 0.15 else "flat")
+    return {
+        "direction": direction,
+        "slope_pct_per_bar": round(slope / mean_px * 100, 4),
+        "upper_rail": round(float(cu), 8), "lower_rail": round(float(cl), 8),
+        "mid": round(float(mid[-1]), 8), "width_pct": round(width_pct, 2),
+        "touches_upper": touches_upper, "touches_lower": touches_lower,
+        "r_squared": round(float(r2), 3), "position": round(float(pos), 3),
+        "broke_out": broke_out,
+    }
+
+
+def detect_trendlines(frame: pd.DataFrame, *, window: int = 150, swing_k: int = 3,
+                      min_touches: int = 2, tol_atr: float = 0.6) -> "dict | None":
+    """Discover precise support/resistance TRENDLINES by fitting lines through swing
+    pivots that price respects — the hand-drawn channel lines. Returns the current
+    support line price, resistance line price, their slopes, touch counts, and (if the
+    two are roughly parallel) the channel type + where price sits in it.
+    """
+    df = normalize_ohlcv(frame)
+    n = min(window, len(df))
+    if n < 40:
+        return None
+    seg = df.iloc[-n:]
+    high = seg["high"].to_numpy(float)
+    low = seg["low"].to_numpy(float)
+    close = seg["close"].to_numpy(float)
+    tr = np.maximum(high[1:] - low[1:], np.abs(high[1:] - close[:-1]))
+    atr = float(np.nanmean(tr)) or (close[-1] * 0.01)
+    tol = atr * tol_atr
+    ph = [i for i in range(swing_k, n - swing_k) if high[i] == np.max(high[i - swing_k:i + swing_k + 1])]
+    pl = [i for i in range(swing_k, n - swing_k) if low[i] == np.min(low[i - swing_k:i + swing_k + 1])]
+
+    def _best(piv: list, series: np.ndarray, side: str):
+        best = None
+        for a in range(len(piv)):
+            for b in range(a + 1, len(piv)):
+                x1, x2 = piv[a], piv[b]
+                if x2 == x1:
+                    continue
+                slope = (series[x2] - series[x1]) / (x2 - x1)
+                icpt = series[x1] - slope * x1
+                touches, ok = 0, True
+                for j in range(x1, n):
+                    line = slope * j + icpt
+                    if side == "res" and high[j] > line + tol:
+                        ok = False
+                        break
+                    if side == "sup" and low[j] < line - tol:
+                        ok = False
+                        break
+                    px = high[j] if side == "res" else low[j]
+                    if abs(px - line) <= tol:
+                        touches += 1
+                if ok and touches >= min_touches:
+                    score = touches + x2 / n          # prefer more touches + more recent
+                    if best is None or score > best[3]:
+                        best = (slope, icpt, touches, score)
+        return best
+
+    res = _best(ph, high, "res")
+    sup = _best(pl, low, "sup")
+    if not res and not sup:
+        return None
+    out: dict = {}
+    cur = float(close[-1])
+    if res:
+        rp = float(res[0] * (n - 1) + res[1])
+        out["resistance"] = {"price_now": round(rp, 8),
+                             "slope_pct": float(round(res[0] / cur * 100, 4)),
+                             "touches": int(res[2])}
+    if sup:
+        sp = float(sup[0] * (n - 1) + sup[1])
+        out["support"] = {"price_now": round(sp, 8),
+                          "slope_pct": float(round(sup[0] / cur * 100, 4)),
+                          "touches": int(sup[2])}
+    if res and sup:
+        rp, sp = out["resistance"]["price_now"], out["support"]["price_now"]
+        denom = abs(res[0]) + abs(sup[0]) + 1e-12
+        if abs(res[0] - sup[0]) / denom < 0.6 and rp > sp:   # roughly parallel = channel
+            avg = (res[0] + sup[0]) / 2
+            pos = (cur - sp) / (rp - sp) if rp > sp else 0.5
+            out["channel"] = {
+                "type": "ascending" if avg > 0 else ("descending" if avg < 0 else "horizontal"),
+                "slope_pct": float(round(avg / cur * 100, 4)), "position": float(round(pos, 3)),
+                "width_pct": float(round((rp - sp) / cur * 100, 2))}
+    return out or None
+
+
+def detect_liquidity_sweep(frame: pd.DataFrame, *, lookback: int = 24, recent: int = 4,
+                           min_penetration: float = 0.0008) -> "dict | None":
+    """Detect a bullish LIQUIDITY SWEEP (spring): a recent candle's LOW pierced below
+    a prior swing low (running the stops resting there) but price RECLAIMED — closed
+    back above that level and held. One of the highest-probability reversals.
+
+    Returns {swept_level, sweep_low, penetration_pct, bars_ago, reclaim_strength} or None.
+    """
+    df = normalize_ohlcv(frame)
+    n = len(df)
+    if n < lookback + recent + 2:
+        return None
+    low = df["low"].to_numpy(float)
+    close = df["close"].to_numpy(float)
+    high = df["high"].to_numpy(float)
+    tr = np.maximum(high[1:] - low[1:], np.abs(high[1:] - close[:-1]))
+    atr = float(np.nanmean(tr[-lookback:])) or (close[-1] * 0.01)
+    # Scan the last few bars for a sweep+reclaim of the prior support.
+    for i in range(n - recent, n):
+        if i - lookback < 0:
+            continue
+        prior_low = float(np.min(low[i - lookback:i]))   # the support / stop pool
+        if prior_low <= 0:
+            continue
+        pen = (prior_low - low[i]) / prior_low
+        # bar i wicked BELOW prior support but CLOSED back above it (the reclaim)…
+        if low[i] < prior_low and close[i] > prior_low and pen >= min_penetration:
+            # …and every bar since has held above it (the reclaim stuck).
+            if all(close[j] >= prior_low for j in range(i, n)):
+                reclaim = (close[-1] - prior_low) / atr if atr > 0 else 0.0
+                return {"swept_level": round(float(prior_low), 10), "sweep_low": round(float(low[i]), 10),
+                        "penetration_pct": float(round(pen * 100, 3)), "bars_ago": int(n - 1 - i),
+                        "reclaim_strength": float(round(reclaim, 2))}
+    return None
+
+
+def detect_volume_climax(frame: pd.DataFrame, *, lookback: int = 20, vol_mult: float = 2.5,
+                         recent: int = 3) -> "dict | None":
+    """A recent candle with a VOLUME SPIKE (>= vol_mult x its recent average) that is
+    also a bullish reversal — closed in the upper portion of its range and/or a long
+    lower wick (hammer) after a decline. Capitulation/climax = strong reversal tell.
+
+    Returns {climax_low, vol_x, close_loc, bars_ago} or None.
+    """
+    df = normalize_ohlcv(frame)
+    n = len(df)
+    if n < lookback + recent:
+        return None
+    o = df["open"].to_numpy(float)
+    h = df["high"].to_numpy(float)
+    l = df["low"].to_numpy(float)
+    c = df["close"].to_numpy(float)
+    v = df["volume"].to_numpy(float)
+    base = v[max(0, n - lookback - recent):n - recent]
+    avg_vol = float(np.mean(base)) if base.size else 0.0
+    if avg_vol <= 0:                       # no volume (e.g., CoinGecko-sourced pairs)
+        return None
+    for i in range(n - recent, n):
+        if v[i] < avg_vol * vol_mult:
+            continue
+        rng = h[i] - l[i]
+        if rng <= 0:
+            continue
+        close_loc = (c[i] - l[i]) / rng
+        lower_wick = min(o[i], c[i]) - l[i]
+        prior_down = c[i - 1] < c[max(0, i - 3)]
+        if prior_down and (close_loc > 0.6 or lower_wick > rng * 0.5):
+            return {"climax_low": round(float(l[i]), 10), "vol_x": float(round(v[i] / avg_vol, 1)),
+                    "close_loc": float(round(close_loc, 2)), "bars_ago": int(n - 1 - i)}
+    return None
+
+
+def detect_vwap_reversion(frame: pd.DataFrame, *, window: int = 30, recent: int = 3,
+                          max_dist: float = 2.0) -> "dict | None":
+    """Mean-reversion long: price recently dipped to/below the rolling VWAP and is now
+    RECLAIMING it (close back above, still near). Works in ranges and pullbacks.
+
+    Returns {vwap, dist_pct, bars_ago} or None.
+    """
+    df = normalize_ohlcv(frame)
+    n = len(df)
+    if n < window + recent:
+        return None
+    h = df["high"].to_numpy(float)
+    l = df["low"].to_numpy(float)
+    c = df["close"].to_numpy(float)
+    v = df["volume"].to_numpy(float)
+    if float(np.sum(v[-window:])) <= 0:    # no volume to weight by
+        return None
+    tp = (h + l + c) / 3.0
+    pv = tp * v
+    vwap = np.array([pv[max(0, i - window):i + 1].sum() / max(v[max(0, i - window):i + 1].sum(), 1e-9)
+                     for i in range(n)])
+    cur, cur_vwap = c[-1], vwap[-1]
+    if cur_vwap <= 0:
+        return None
+    dipped = any(l[i] < vwap[i] for i in range(n - recent, n))
+    dist = (cur - cur_vwap) / cur_vwap * 100
+    if dipped and cur >= cur_vwap and abs(dist) <= max_dist:
+        return {"vwap": round(float(cur_vwap), 10), "dist_pct": float(round(dist, 2)), "bars_ago": 0}
+    return None
+
+
 @dataclass
 class LevelCandidate:
     price: float
@@ -114,6 +460,10 @@ def discover_pair_frames(data_dir: Path, pair: str) -> dict[str, pd.DataFrame]:
     if hourly is not None:
         for timeframe in ("4h", "1d", "1w"):
             frames[timeframe] = resample_completed(hourly, TIMEFRAME_RULES[timeframe][0])
+        # Monthly: resample from daily for better precision (no aliasing from 1h).
+        daily = frames.get("1d")
+        if daily is not None and not daily.empty:
+            frames["1mo"] = resample_completed(daily, TIMEFRAME_RULES["1mo"][0])
     return frames
 
 
@@ -129,7 +479,7 @@ def detect_key_levels(
     candidates: list[LevelCandidate] = []
     coverage = {}
     latest_frame = next(
-        (frames[name] for name in ("5m", "1h", "4h", "1d", "1w") if name in frames),
+        (frames[name] for name in ("5m", "1h", "4h", "1d", "1w", "1mo") if name in frames),
         None,
     )
     if latest_frame is None or latest_frame.empty:
@@ -146,8 +496,13 @@ def detect_key_levels(
             "candles": len(normalized),
             "first_at": int(normalized["date"].iloc[0].timestamp()),
             "last_at": int(normalized["date"].iloc[-1].timestamp()),
-            "derived": timeframe in {"4h", "1d", "1w"},
+            "derived": timeframe in {"4h", "1d", "1w", "1mo"},
         }
+        # Only HTF timeframes are used for zone candidate generation.
+        # 5m is excluded — intraday pivot noise inflates zone counts and
+        # produces low-quality levels that institutions do not respect.
+        if timeframe not in ZONE_TIMEFRAMES:
+            continue
         candidates.extend(
             _pivot_candidates(normalized, timeframe, weight, pivot_radius, minimum_tolerance)
         )
@@ -386,9 +741,19 @@ def _cluster_candidates(candidates: list[LevelCandidate], now: int) -> list[dict
         age_days = max(0.0, (now - latest_at) / 86400)
         recency = math.exp(-age_days / 120)
         confluence = 1.0 + 0.35 * (len(timeframes) - 1)
-        significance = float(weights.sum() * recency * confluence)
+        # Reaction sharpness bonus: each additional pivot hit beyond the first
+        # adds diminishing-return weight.  A zone tested 5+ times on HTF is far
+        # more significant than one tested once.
+        reaction_bonus = 1.0 + 0.20 * math.log1p(len(cluster) - 1)
+        significance = float(weights.sum() * recency * confluence * reaction_bonus)
         support_count = sum(row.kind == "support" for row in cluster)
         resistance_count = len(cluster) - support_count
+        # Classification: major when any member is from a daily-or-higher timeframe.
+        is_major = bool(set(timeframes) & MAJOR_TIMEFRAMES)
+        # HTF bonus: major zones get a 1.4× significance multiplier vs minor-only.
+        if is_major:
+            significance *= 1.4
+        classification = "major" if is_major else "minor"
         zones.append(
             {
                 "price": round(price, 12),
@@ -406,6 +771,7 @@ def _cluster_candidates(candidates: list[LevelCandidate], now: int) -> list[dict
                 "timeframes": timeframes,
                 "latest_reaction_at": latest_at,
                 "significance": round(significance, 4),
+                "classification": classification,
             }
         )
     return zones
@@ -453,6 +819,43 @@ def _augment_zone_liquidity(zones: list[dict], frames: dict[str, pd.DataFrame]) 
         zone["touch_count"] = touched
 
 
+def _zone_reaction_stats(conn, pair: str, zone_id: str, lower: float, upper: float) -> dict:
+    """Query measured reactions at this zone from level_touches + level_reactions.
+
+    Returns {reaction_count, avg_atr_intensity, last_reaction_at, sharpness_bonus}
+    where sharpness_bonus is a significance multiplier derived from reaction quality.
+    """
+    try:
+        row = conn.execute(
+            """SELECT COUNT(lr.touch_id) AS cnt,
+                      AVG(lr.atr_intensity) AS avg_intensity,
+                      MAX(lt.touch_ts) AS last_at
+               FROM level_touches lt
+               JOIN level_reactions lr ON lr.touch_id = lt.touch_id
+               WHERE lt.pair = ?
+                 AND lt.level_price BETWEEN ? AND ?
+                 AND lr.outcome IN ('bounce_bullish','bounce_bearish',
+                                    'breakout_bullish','breakout_bearish')""",
+            (pair, lower * 0.995, upper * 1.005),
+        ).fetchone()
+        cnt = int(row[0] or 0)
+        avg_intensity = float(row[1] or 0.0)
+        last_at = int(row[2] or 0)
+        # Sharpness bonus: 1.0 baseline, scaling up with reaction count and ATR intensity.
+        # e.g. 5 reactions at 1.5 ATR → bonus ≈ 1.25; 10 reactions at 2.0 ATR → ≈ 1.40
+        import math as _m
+        sharpness_bonus = 1.0 + 0.08 * _m.log1p(cnt) * min(avg_intensity, 3.0)
+        return {
+            "reaction_count": cnt,
+            "avg_atr_intensity": round(avg_intensity, 4),
+            "last_reaction_at": last_at,
+            "sharpness_bonus": round(sharpness_bonus, 4),
+        }
+    except Exception:
+        return {"reaction_count": 0, "avg_atr_intensity": 0.0,
+                "last_reaction_at": 0, "sharpness_bonus": 1.0}
+
+
 def persist_zones(conn, pair: str, book: dict) -> int:
     """Upsert a pair's zones into liquidity_zones; age out zones no longer present."""
     from event_pipeline.market_structure.schema import transaction
@@ -465,28 +868,44 @@ def persist_zones(conn, pair: str, book: dict) -> int:
             zid = zone_id_for(pair, center)
             seen_ids.append(zid)
             timeframes = json.dumps(zone.get("timeframes", []), separators=(",", ":"))
+            lower = float(zone.get("lower") or 0.0)
+            upper = float(zone.get("upper") or 0.0)
+            base_sig = float(zone.get("significance") or 0.0)
+            classification = str(zone.get("classification", "minor"))
+
+            # Augment significance with measured reaction sharpness from the DB.
+            rs = _zone_reaction_stats(conn, pair, zid, lower, upper)
+            final_sig = round(base_sig * rs["sharpness_bonus"], 4)
+
             conn.execute(
                 """
                 INSERT INTO liquidity_zones
                   (pair, zone_id, center_price, lower, upper, kind, timeframes,
                    confluence_count, significance, volume_liquidity, touch_count,
-                   dwell_ratio, first_seen_at, updated_at, active)
-                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,1)
+                   dwell_ratio, reaction_count, reaction_rate, classification,
+                   first_seen_at, last_reaction_at, updated_at, active)
+                VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,1)
                 ON CONFLICT(pair, zone_id) DO UPDATE SET
                   center_price=excluded.center_price, lower=excluded.lower,
                   upper=excluded.upper, kind=excluded.kind, timeframes=excluded.timeframes,
                   confluence_count=excluded.confluence_count, significance=excluded.significance,
                   volume_liquidity=excluded.volume_liquidity, touch_count=excluded.touch_count,
-                  dwell_ratio=excluded.dwell_ratio, updated_at=excluded.updated_at, active=1
+                  dwell_ratio=excluded.dwell_ratio,
+                  reaction_count=excluded.reaction_count, reaction_rate=excluded.reaction_rate,
+                  classification=excluded.classification,
+                  last_reaction_at=CASE WHEN excluded.last_reaction_at > 0
+                      THEN excluded.last_reaction_at ELSE liquidity_zones.last_reaction_at END,
+                  updated_at=excluded.updated_at, active=1
                 """,
-                (pair, zid, center, float(zone.get("lower") or 0.0),
-                 float(zone.get("upper") or 0.0), str(zone.get("kind", "pivot")),
+                (pair, zid, center, lower, upper, str(zone.get("kind", "pivot")),
                  timeframes, len(zone.get("timeframes", [])),
-                 float(zone.get("significance") or 0.0),
+                 final_sig,
                  float(zone.get("volume_liquidity") or 0.0),
                  int(zone.get("touch_count") or 0),
                  float(zone.get("dwell_ratio") or 0.0),
-                 now, now),
+                 rs["reaction_count"], rs["avg_atr_intensity"],
+                 classification,
+                 now, rs["last_reaction_at"], now),
             )
         # Age out zones for this pair that were not in the latest map.
         if seen_ids:

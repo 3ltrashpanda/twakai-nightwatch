@@ -23,17 +23,30 @@
     const body = r.replace(/^skip:/, '');
     const lower = body.toLowerCase();
 
-    // ── ROUTER: rule fallback (Claude unavailable) ──
+    // ── ROUTER: AI routing results ──
     if (lower.includes('rule_fallback')) {
+      const isUnavailable = lower.includes('claude unavailable') || lower.includes('unavailable');
       const cond = (body.match(/rule_fallback:([a-z_0-9]+)/i) || [])[1] || 'no_signal';
-      const condTxt = cond.replace(/_/g, ' ');
+      const condTxt = {
+        no_signal: 'no qualifying setup at this level',
+        htf_block: 'higher-timeframe trend is bearish',
+        stale_data: 'market data too old to act on',
+        low_score: 'signal score below minimum threshold',
+      }[cond] || cond.replace(/_/g, ' ');
+      if (isUnavailable) {
+        return {
+          verdict: 'RULE FALLBACK',
+          plain: 'Claude was unreachable — rule-based filter ran and declined: ' + condTxt + '.',
+          kind: 'warn',
+        };
+      }
       return {
-        verdict: 'RULE: NO_TRADE',
-        plain: 'AI router unavailable — Claude was UNAVAILABLE, so the rule fallback ran and declined (' + condTxt + ').',
-        kind: 'warn',
+        verdict: 'AI: FILTERED',
+        plain: 'Pre-flight filter declined: ' + condTxt + '. (Claude reviewed higher-quality signals this cycle.)',
+        kind: 'skip',
       };
     }
-    if (lower.includes('ai_router:no_trade'))
+    if (lower.includes('ai_router:no_trade') || lower.includes('ai_router:hold'))
       return { verdict: 'AI: NO_TRADE', plain: 'Claude reviewed the setup and chose not to trade.', kind: 'skip' };
     if (lower.match(/ai_router:(enter|trade)/))
       return { verdict: 'AI: ENTER', plain: 'Claude approved entry.', kind: 'pass' };
@@ -62,14 +75,34 @@
       return { verdict: 'TOO FEW TOUCHES', plain: 'not enough historical level touches to trust the edge.', kind: 'block' };
     if (lower.includes('spot_long_only') || lower.includes('long_only'))
       return { verdict: 'SPOT LONG-ONLY', plain: 'short signal rejected — spot stack can only go long.', kind: 'skip' };
+    if (lower.startsWith('bearish_signal') || lower.includes('toxic_event') || lower.includes('toxic_bearish')) {
+      const evt = (body.match(/bearish_signal:([a-z_0-9]+)/i) || body.match(/toxic(?:_event|_bearish_long)?:([a-z_0-9]+)/i) || [])[1] || '';
+      return {
+        verdict: 'BEAR SIGNAL',
+        plain: 'bearish event (' + (evt || body).replace(/_/g,' ') + ') — skipping long entry. If holding this pair, consider exit.',
+        kind: 'skip',
+      };
+    }
+    if (lower.startsWith('exited:') || lower.startsWith('exit_paper') || lower.startsWith('exit_live')) {
+      const p = (body.match(/exit[_a-z]*:([A-Z0-9/]+)/) || [])[1] || '';
+      return { verdict: 'EXIT TRIGGERED', plain: 'bearish signal triggered close of open ' + p + ' position.', kind: 'warn' };
+    }
 
     // ── execution gates ──
     if (lower.includes('unverified_contract') || lower.includes('live_unverified'))
       return { verdict: 'UNVERIFIED CONTRACT', plain: 'token’s BSC contract not verified yet — blocked for safety.', kind: 'block' };
     if (lower.includes('max_open'))
       return { verdict: 'AT CAPACITY', plain: 'stack already holds the maximum number of open trades.', kind: 'skip' };
-    if (lower.includes('duplicate'))
-      return { verdict: 'DUPLICATE PAIR', plain: 'already holding an open position on this pair.', kind: 'skip' };
+    if (lower.startsWith('already_holding') || lower.includes('duplicate')) {
+      const ep  = (body.match(/entry@([0-9.]+)/) || [])[1];
+      const age = (body.match(/age(\d+)s/) || [])[1];
+      const ageStr = age ? (parseInt(age) < 3600 ? Math.round(age/60) + 'm ago' : Math.round(age/3600) + 'h ago') : '';
+      return {
+        verdict: 'ALREADY HOLDING',
+        plain: 'already holding an open position on this pair' + (ep ? ' — entered @ ' + ep : '') + (ageStr ? ' (' + ageStr + ')' : '') + '. Use scale-in (conv ≥ 0.60) or wait for close.',
+        kind: 'skip',
+      };
+    }
     if (lower.includes('low_confidence') || lower.includes('confidence'))
       return { verdict: 'LOW CONFIDENCE', plain: 'signal confidence under this stack’s minimum threshold.', kind: 'skip' };
     if (lower.includes('daily_loss') || lower.includes('max_daily'))
@@ -132,7 +165,9 @@
       if (!z) return lbl + ': —';
       const dp = (z.distance_pct == null || isNaN(z.distance_pct)) ? '' : ` ${z.distance_pct >= 0 ? '+' : ''}${Number(z.distance_pct).toFixed(2)}%`;
       const sig = z.significance != null ? ` · sig ${Math.round(z.significance)}` : '';
-      return `${lbl}: ${Twak.fmtPrice(z.center)} (${z.kind || '—'})${dp}${sig}`;
+      const cls = z.classification ? ` [${z.classification}]` : '';
+      const tfs = z.timeframes ? ` {${z.timeframes.join(',')}}` : '';
+      return `${lbl}: ${Twak.fmtPrice(z.center)} (${z.kind || '—'})${dp}${sig}${cls}${tfs}`;
     };
     const tip = [
       `position: ${pos}`,
@@ -209,12 +244,13 @@
     if (router.reached) {
       const d = Twak.decodeReason(result);
       const enter = router.action && /ENTER|TRADE/.test(router.action);
+      const isRuleUnavail = result.toLowerCase().includes('claude unavailable');
       steps.push({
         n: 4, label: 'Router · ' + (router.source || '?'),
-        kind: router.isRule ? 'warn' : (enter ? 'pass' : 'skip'),
-        verdict: (router.isRule ? 'RULE' : 'AI') + ': ' + (router.action || '?'),
+        kind: router.isRule ? (isRuleUnavail ? 'warn' : 'skip') : (enter ? 'pass' : 'skip'),
+        verdict: (router.isRule ? (isRuleUnavail ? 'RULE' : 'AI: FILTERED') : 'AI') + ': ' + (router.action || '?'),
         detail: (router.isRule
-          ? '⚠ Claude UNAVAILABLE — rule fallback ran. '
+          ? (isRuleUnavail ? '⚠ Claude UNAVAILABLE — rule fallback ran. ' : 'Pre-flight filter ran. ')
           : 'Claude decided. ') + d.plain
           + (router.zss != null ? '  ZSS ' + Math.round(router.zss * 100) : '')
           + (router.strat ? '  [' + router.strat.replace(/_/g, ' ') + ']' : ''),
@@ -284,7 +320,7 @@
         <span>signal_id <b>${(sig.signal_id || '—').slice(0, 14)}</b></span>
         <span>dispatched <b>${ageTxt}</b></span>
         ${dispatchLag != null ? `<span>gen→dispatch <b>${dispatchLag}s</b></span>` : ''}
-        <span>router <b style="color:${router.isRule ? 'var(--amber)' : router.reached ? 'var(--green)' : 'var(--muted)'}">${router.reached ? (router.isRule ? 'RULE (Claude unavailable)' : 'AI (Claude)') : 'not reached'}</b></span>
+        <span>router <b style="color:${router.isRule ? (result.toLowerCase().includes('claude unavailable') ? 'var(--amber)' : 'var(--muted)') : router.reached ? 'var(--green)' : 'var(--muted)'}">${router.reached ? (router.isRule ? (result.toLowerCase().includes('claude unavailable') ? 'RULE (Claude unavailable)' : 'FILTERED (pre-flight)') : 'AI (Claude)') : 'not reached'}</b></span>
         ${engineHTML}
       </div>
       <p class="ts-label" style="margin:0;color:rgba(113,148,131,.65)">DECISION JOURNEY</p>

@@ -671,10 +671,16 @@ function _applySignalFilters() {
   );
 
   const rows = filtered.map(s => {
-    const dirColor = (s.direction || '').includes('long') || (s.direction || '').includes('bull')
-      ? 'var(--green)' : '#f66';
     const result      = s.dispatch_result || '';
     const shortResult = result.length > 80 ? result.slice(0, 80) + '…' : result;
+    const _evtL = (s.level_type || s.event_type || '').toLowerCase();
+    const _isBear = ['cross_below','fvg_bearish','_bearish','cross_under','death_cross',
+        'macd_cross_down','exit_overbought','accel_flip_down','obv_distribution',
+        'sma_cross_below','ema_cross_below','regression_upper','rsi_overbought',
+        'bb_upper_touch'].some(t => _evtL.includes(t))
+      || result.includes('bearish_signal') || result.includes('toxic_event');
+    const dirLabel    = _isBear ? 'BEAR' : ((s.direction||'').includes('long') ? 'LONG' : 'BULL');
+    const dirColor    = _isBear ? '#f66' : 'var(--green)';
     const conf        = typeof s.confidence === 'number' ? (s.confidence * 100).toFixed(0) + '%' : '—';
     const _stackBadge = (val, stack) => {
       if (!val) return '<span style="color:var(--muted);font-size:8px">—</span>';
@@ -688,7 +694,7 @@ function _applySignalFilters() {
       <td style="font:9px ui-monospace,monospace;color:var(--muted)">${tsTime(s.dispatched_at)}</td>
       <td><strong style="cursor:pointer;color:var(--cyan)" onclick="openFingerprintModal('${s.pair}')">${s.pair}</strong></td>
       <td style="font-size:9px;color:var(--cyan)">${(s.level_type || '').replace(/_/g,' ')}</td>
-      <td style="color:${dirColor};font-size:9px;font-weight:700">${s.direction || '—'}</td>
+      <td style="color:${dirColor};font-size:9px;font-weight:700">${dirLabel}</td>
       <td style="font-size:9px">${conf}</td>
       <td style="display:flex;gap:4px;align-items:center;padding:6px 8px">${_stackBadge(s.paper_result,'paper')}</td>
       <td style="font-size:9px;color:var(--muted);max-width:300px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${result.replace(/"/g,'&quot;')}">${shortResult}</td>
@@ -732,7 +738,13 @@ function renderRouterDecisions(dash) {
     const rt     = Twak.parseRouter(result);
     const isRule = rt.isRule;
     const source = rt.source;
-    const dirColor  = (s.direction||'').includes('long') || (s.direction||'').includes('bull') ? 'var(--green)' : '#f66';
+    const _evtLow2  = (s.event_type || s.level_type || '').toLowerCase();
+    const _isBear2  = ['cross_below','fvg_bearish','_bearish','cross_under','death_cross',
+                        'macd_cross_down','exit_overbought','accel_flip_down','obv_distribution',
+                        'sma_cross_below','ema_cross_below','regression_upper','rsi_overbought',
+                        'bb_upper_touch'].some(t => _evtLow2.includes(t))
+                   || result.includes('bearish_signal') || result.includes('toxic_event');
+    const dirColor  = _isBear2 ? '#f66' : 'var(--green)';
     const conf = typeof s.confidence === 'number' ? s.confidence : null;
     const zss  = rt.zss;
     const zssColor  = zss == null ? 'var(--muted)' : zss >= 0.6 ? '#69ffad' : zss >= 0.4 ? '#ffc350' : '#f66';
@@ -773,14 +785,14 @@ function renderRouterDecisions(dash) {
         ${health ? `<span style="font:700 7px ui-monospace,monospace;color:${healthColor};margin-left:4px">${health.slice(0,4).toUpperCase()}</span>` : ''}
       </td>
       <td class="seg-router">
-        <span style="color:${dirColor};font:700 9px ui-monospace,monospace">${(s.direction||'—').toUpperCase().slice(0,4)}</span>
+        <span style="color:${dirColor};font:700 9px ui-monospace,monospace">${_isBear2 ? 'BEAR' : (s.direction||'LONG').toUpperCase().slice(0,4)}</span>
         <span style="font-size:8px;color:var(--muted)"> · ${conf != null ? (conf*100).toFixed(0)+'%' : '—'}</span>
       </td>
       <td style="white-space:nowrap">${zssBar}</td>
       <td style="font:9px ui-monospace,monospace">${Twak.fmtPrice(s.event_price)}</td>
       <td style="text-align:center">${Twak.volCell(s.event_volume_ratio)}</td>
       <td>${Twak.zoneCell(s.zone_context)}</td>
-      <td><span class="dpill ${dCls}" title="${isRule ? '⚠ Rule fallback — Claude was unavailable' : source ? 'Claude AI decision' : 'Pre-filter / gate skip'}">${source ? source+': ' : ''}${routeAction}</span></td>
+      <td><span class="dpill ${dCls}" title="${isRule ? (result.toLowerCase().includes('claude unavailable') ? '⚠ Rule fallback — Claude was unavailable' : 'Pre-flight filter ran — no qualifying setup') : source ? 'Claude AI decision' : 'Pre-filter / gate skip'}">${source ? source+': ' : ''}${routeAction}</span></td>
       <td class="seg-out">${paperCell}</td>
     </tr>`;
   }).join('') || '<tr><td colspan="11" style="text-align:center;color:var(--muted)">No router decisions yet</td></tr>';
@@ -803,8 +815,10 @@ function _renderPaperPipelineStrip(dash, signals) {
   set('ppl-ingest', `${ws} · ${pairs.length} pairs`);
   set('ppl-fp', `${fps.length} FPs · ${edgeCount} w/ edge`);
   const reached = signals.filter(s => (s.dispatch_result||'').includes('ai_router:'));
-  const ruleN = reached.filter(s => (s.dispatch_result||'').includes('rule_fallback')).length;
-  set('ppl-router', `${reached.length - ruleN} AI · ${ruleN} rule`);
+  const ruleN = reached.filter(s => (s.dispatch_result||'').toLowerCase().includes('claude unavailable')).length;
+  const filtN = reached.filter(s => (s.dispatch_result||'').includes('rule_fallback') && !(s.dispatch_result||'').toLowerCase().includes('claude unavailable')).length;
+  const aiN2 = reached.length - ruleN - filtN;
+  set('ppl-router', `${aiN2} AI · ${filtN} filt · ${ruleN} rule`);
   const entered = signals.filter(s => (s.paper_result||'').startsWith('opened:')).length;
   set('ppl-gate', `${signals.length} eval`);
   set('ppl-outcome', `${entered} opened · ${signals.length - entered} held`);

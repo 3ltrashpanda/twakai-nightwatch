@@ -18,6 +18,7 @@ pyvenv.cfg
 .agents/
 .mcp.*
 .mcp
+*/__pycache__
 
 # Distribution / packaging
 .Python

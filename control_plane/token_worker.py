@@ -136,27 +136,120 @@ class WorkerSignal:
 
 # ── Binance public REST helpers ───────────────────────────────────────────────
 
+# Binance.US is the ONLY public REST host we use: from a US host api.binance.com
+# returns HTTP 451 (geo-block), and api.binance.us serves the same klines with 200.
+# A .com fallback only ever 451s and then poisons the symbol cache, so it is gone.
 KLINE_ENDPOINTS = (
     "https://api.binance.us/api/v3/klines",
-    "https://api.binance.com/api/v3/klines",
 )
+EXCHANGE_INFO_URL = "https://api.binance.us/api/v3/exchangeInfo"
 
-# Symbols that returned HTTP 451 (legal/geo-block) — skip permanently this session
+# Symbols that returned a genuine HTTP 451 from Binance.US (should never happen in
+# practice) — skipped for this session. Transient failures (timeout/429/network) do
+# NOT block: they are retried on the next cycle so coverage self-heals.
 _KLINE_BLOCKED: set[str] = set()
 
+
+class _BinanceRateLimiter:
+    """Weight-aware throttle for Binance.US public REST.
+
+    Binance enforces an IP-wide REQUEST_WEIGHT budget per minute (exposed via
+    exchangeInfo's rateLimits and the X-MBX-USED-WEIGHT-1M response header). Violating
+    it returns HTTP 429, and continuing earns an IP ban (HTTP 418) — which would take
+    the whole data feed down. This limiter reads the real cap from exchangeInfo, paces
+    requests against the server's own used-weight header, stays under a safety fraction
+    of the cap, and honors Retry-After on 429/418. Shared across all worker threads.
+    """
+    _SAFETY = 0.75   # never spend past 75% of the cap, leaving headroom for bursts
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._weight_cap = 1200          # Binance.US default /min; refined from exchangeInfo
+        self._used_weight = 0
+        self._window_start = time.time()
+        self._banned_until = 0.0
+        self._info_loaded = False
+
+    def _load_limits(self) -> None:
+        if self._info_loaded:
+            return
+        self._info_loaded = True         # try once; keep the safe default if it fails
+        try:
+            req = urllib.request.Request(EXCHANGE_INFO_URL, headers={"User-Agent": "TwakAI/1.0"})
+            with urllib.request.urlopen(req, timeout=10) as resp:
+                info = json.loads(resp.read())
+            for rl in info.get("rateLimits", []):
+                if (rl.get("rateLimitType") == "REQUEST_WEIGHT"
+                        and rl.get("interval") == "MINUTE"):
+                    self._weight_cap = int(rl["limit"]) * int(rl.get("intervalNum", 1))
+                    log.info("binance.us REQUEST_WEIGHT cap = %d/min", self._weight_cap)
+                    break
+        except Exception as exc:
+            log.warning("exchangeInfo rate probe failed (default %d/min): %s",
+                        self._weight_cap, exc)
+
+    def acquire(self, weight: int = 2) -> None:
+        """Block until it is safe to spend `weight` request-weight units."""
+        self._load_limits()
+        while True:
+            with self._lock:
+                now = time.time()
+                if now >= self._banned_until:
+                    if now - self._window_start >= 60:
+                        self._window_start = now
+                        self._used_weight = 0
+                    if self._used_weight + weight <= self._weight_cap * self._SAFETY:
+                        self._used_weight += weight
+                        return
+                    sleep_for = max(0.05, 60.0 - (now - self._window_start))
+                else:
+                    sleep_for = self._banned_until - now
+            time.sleep(min(sleep_for, 5.0))
+
+    def observe(self, used_header: "str | None", *, status: "int | None" = None,
+                retry_after: "str | None" = None) -> None:
+        """Sync with the server's accounting and back off on a rate-limit response."""
+        with self._lock:
+            if used_header is not None:
+                try:
+                    self._used_weight = max(self._used_weight, int(used_header))
+                except (TypeError, ValueError):
+                    pass
+            if status in (418, 429):
+                try:
+                    wait = float(retry_after) if retry_after else 30.0
+                except (TypeError, ValueError):
+                    wait = 30.0
+                self._banned_until = max(self._banned_until, time.time() + wait)
+                log.warning("binance rate limit hit (HTTP %s) — backing off %.0fs",
+                            status, wait)
+
+
+_RATE = _BinanceRateLimiter()
+
+
 def _fetch_klines(symbol: str, interval: str = "5m", limit: int = 300) -> list:
-    """Fetch OHLCV klines from public REST, preferring Binance.US."""
+    """Fetch OHLCV klines from Binance.US public REST (rate-limit compliant)."""
     if symbol in _KLINE_BLOCKED:
         return []
     import urllib.error
+    # klines weight: 1 for limit<=100, 2 for 101-500, 5 for 501-1000, 10 above.
+    weight = 1 if limit <= 100 else 2 if limit <= 500 else 5 if limit <= 1000 else 10
     last_error: Exception | None = None
     for endpoint in KLINE_ENDPOINTS:
         url = f"{endpoint}?symbol={symbol}&interval={interval}&limit={limit}"
         try:
+            _RATE.acquire(weight)
             req = urllib.request.Request(url, headers={"User-Agent": "TwakAI/1.0"})
             with urllib.request.urlopen(req, timeout=10) as resp:
+                _RATE.observe(resp.headers.get("X-MBX-USED-WEIGHT-1M"))
                 return json.loads(resp.read())
         except urllib.error.HTTPError as exc:
+            if exc.code in (418, 429):
+                _RATE.observe(exc.headers.get("X-MBX-USED-WEIGHT-1M"), status=exc.code,
+                              retry_after=exc.headers.get("Retry-After"))
+                last_error = exc
+                continue
             if exc.code == 451:
                 _KLINE_BLOCKED.add(symbol)
                 log.warning("klines blocked (HTTP 451) %s — skipping for this session", symbol)
@@ -165,7 +258,8 @@ def _fetch_klines(symbol: str, interval: str = "5m", limit: int = 300) -> list:
         except Exception as exc:
             last_error = exc
             continue
-    log.warning("klines fetch failed %s: %s", symbol, last_error)
+    # Transient failure (timeout/429/network) — do NOT block; retried next cycle.
+    log.warning("klines fetch failed %s (retryable): %s", symbol, last_error)
     return []
 
 
@@ -382,13 +476,39 @@ class TokenWorker(threading.Thread):
         except Exception:
             return pd.DataFrame()
 
+    def _load_candles_newer_than(self, after_ts: int) -> "pd.DataFrame":
+        """Load candles from DB newer than after_ts — for BSC-only pairs where Binance API is unavailable."""
+        try:
+            conn = open_db(self._db_path)
+            rows = conn.execute(
+                "SELECT ts, open, high, low, close, volume FROM candles "
+                "WHERE pair=? AND timeframe=? AND ts > ? ORDER BY ts ASC",
+                (self.pair, TIMEFRAME, after_ts),
+            ).fetchall()
+            conn.close()
+            if not rows:
+                return pd.DataFrame()
+            return pd.DataFrame(
+                [{"date": r[0], "open": r[1], "high": r[2], "low": r[3], "close": r[4], "volume": r[5]}
+                 for r in rows]
+            ).set_index("date")
+        except Exception:
+            return pd.DataFrame()
+
     def _tick(self) -> None:
         # Fetch last 3 candles; the last may be incomplete
         raw = _fetch_klines(self.symbol, TIMEFRAME, 3)
         new_df = _klines_to_df(raw)
         if new_df.empty:
-            # API unavailable — still update indicators and scores from existing df
+            # API unavailable (BSC-only pair) — check DB for candles newer than our latest
             if not self._df.empty:
+                latest_ts = int(self._df.index.max())
+                db_new = self._load_candles_newer_than(latest_ts)
+                if not db_new.empty:
+                    self._df = pd.concat([self._df, db_new])
+                    if len(self._df) > SEED_CANDLES + 100:
+                        self._df = self._df.iloc[-(SEED_CANDLES + 100):]
+                    self._persist_candles(db_new)
                 self._recompute_indicators()
                 self._age_pending_windows()
                 self._detect_and_route()

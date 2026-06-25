@@ -56,6 +56,12 @@ INDICATOR_PREFIXES = (
     "pivot_high_approach", "pivot_low_approach", "volume_spike",
     "fvg_", "ob_", "fib_", "prior_day_", "prior_week_",
     "equal_highs", "equal_lows", "round_number",
+    # momentum + flow families
+    "ema_golden_cross", "ema_death_cross", "macd_cross_", "breakout_bar",
+    "accel_flip_", "obv_",
+    # extended strategy events (2026-06-24)
+    "ema_cross_", "ema_bull_stack", "macd_", "volume_", "vwap_",
+    "higher_low", "rsi_",
 )
 
 
